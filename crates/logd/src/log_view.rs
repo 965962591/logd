@@ -242,12 +242,14 @@ impl LogView {
     pub fn load(path: &Path) -> Result<Loaded> {
         let source = Arc::new(FileSource::open(path)?);
         // M5：命中索引缓存就整趟扫描都省了，50GB 二次打开 <1s
-        if let Ok(Some(cached)) = cache::load(path) {
-            return Ok(Loaded {
-                source,
-                index: Arc::new(cached),
-                from_cache: true,
-            });
+        if !source.is_transcoded() {
+            if let Ok(Some(cached)) = cache::load(path) {
+                return Ok(Loaded {
+                    source,
+                    index: Arc::new(cached),
+                    from_cache: true,
+                });
+            }
         }
         // 阶段 A：只索引头部，先把首屏顶出来
         let index = Arc::new(LineIndex::build_head(source.data(), HEAD_BYTES));
@@ -443,8 +445,10 @@ impl LogView {
                 .spawn(async move {
                     let idx = LineIndex::build_full(source.data(), &for_task);
                     // 顺手落盘，下次打开就不用再扫了。写失败不影响功能。
-                    if let Some(i) = idx.as_ref() {
-                        let _ = cache::store(&path, i);
+                    if !source.is_transcoded() {
+                        if let Some(i) = idx.as_ref() {
+                            let _ = cache::store(&path, i);
+                        }
                     }
                     idx
                 })
@@ -535,7 +539,7 @@ impl LogView {
                 // Rotation can briefly leave the original path absent.
                 continue;
             };
-            if disk_len == old_source.len() {
+            if disk_len == old_source.disk_len() {
                 continue;
             }
 
@@ -562,7 +566,7 @@ impl LogView {
             let refreshed = executor
                 .spawn(async move {
                     let source = Arc::new(FileSource::open(path)?);
-                    let append_only = source.len() > old_source_for_build.len()
+                    let append_only = source.disk_len() > old_source_for_build.disk_len()
                         && source.preserves_prefix(&old_source_for_build);
                     let refresh_line = if old_source_for_build.is_empty()
                         || old_source_for_build.data().last() == Some(&b'\n')

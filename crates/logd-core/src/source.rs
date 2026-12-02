@@ -3,16 +3,20 @@
 //! 50GB 文件全程不进堆。`memmap2` 把整个文件映射进 64 位地址空间（128TB 够用），
 //! 常驻内存由 OS page cache 管，进程 RSS 不随文件大小增长。
 //!
-//! **匹配跑在原始字节上**，只有可见的 ~60 行才解码成 `str`。所以关键字在建
-//! matcher 时就按本文件的编码转成字节串（见 [`crate::matcher::encode_pattern`]）。
+//! 匹配跑在 mmap 字节上，关键字按映射的编码编译（见 [`crate::matcher::encode_pattern`]）。
+//! 无 BOM 的 UTF-16LE 日志先流式转换为磁盘上的 UTF-8 映射，其余直接映射原文件。
 
 use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 
 use anyhow::{bail, Context, Result};
+use encoding_rs::{CoderResult, UTF_16LE};
+use memchr::memchr_iter;
 use memmap2::Mmap;
 
 /// 支持可独立逐行解码的 ASCII 兼容编码。
@@ -191,6 +195,7 @@ impl Encoding {
 
 enum Backing {
     Mapped(Mmap),
+    Utf8Snapshot(Mmap),
     /// 空文件在 Windows 上没法 mmap。
     Empty,
     /// 测试用的内存缓冲，免得每个用例都要落盘。
@@ -201,12 +206,16 @@ enum Backing {
 pub struct FileSource {
     path: PathBuf,
     backing: Backing,
-    len: u64,
+    disk_len: u64,
     bom_len: usize,
     encoding: Encoding,
 }
 
 impl FileSource {
+    /// Maps the file for indexing. BOM-less UTF-16LE logs with an ASCII header
+    /// first stream into a temporary UTF-8 mapping with bounded working memory.
+    /// Call from a background worker for interactive opens. I/O failures are
+    /// returned to the caller and the temporary file is reclaimed on close.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = open_log_file(&path).with_context(|| format!("打不开 {}", path.display()))?;
@@ -229,10 +238,16 @@ impl FileSource {
         let mut src = Self {
             path,
             backing,
-            len,
+            disk_len: len,
             bom_len: 0,
             encoding: Encoding::Utf8,
         };
+        if looks_like_utf16le_log(src.data()) {
+            let snapshot = map_utf16le_as_utf8(src.data())
+                .with_context(|| format!("转换 {} 为 UTF-8 失败", src.path.display()))?;
+            src.backing = Backing::Utf8Snapshot(snapshot);
+            return Ok(src);
+        }
         let (enc, bom) = detect_encoding(src.data())?;
         src.encoding = enc;
         src.bom_len = bom;
@@ -242,7 +257,7 @@ impl FileSource {
     #[inline]
     pub fn data(&self) -> &[u8] {
         match &self.backing {
-            Backing::Mapped(m) => m,
+            Backing::Mapped(m) | Backing::Utf8Snapshot(m) => m,
             Backing::Empty => &[],
             #[cfg(test)]
             Backing::Owned(v) => v,
@@ -259,7 +274,7 @@ impl FileSource {
         };
         Self {
             path: PathBuf::from("<memory>"),
-            len: bytes.len() as u64,
+            disk_len: bytes.len() as u64,
             backing: Backing::Owned(bytes),
             bom_len,
             encoding,
@@ -268,12 +283,24 @@ impl FileSource {
 
     #[inline]
     pub fn len(&self) -> u64 {
-        self.len
+        self.data().len() as u64
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.data().is_empty()
+    }
+
+    /// Physical file length at open, for detecting appends. The index uses
+    /// `len()` and offsets into `data()`, which can be transcoded.
+    pub fn disk_len(&self) -> u64 {
+        self.disk_len
+    }
+
+    /// A transcoded mapping has its own byte offsets, so disk-file index
+    /// caches cannot be applied to it.
+    pub fn is_transcoded(&self) -> bool {
+        matches!(&self.backing, Backing::Utf8Snapshot(_))
     }
 
     pub fn path(&self) -> &Path {
@@ -283,10 +310,11 @@ impl FileSource {
     /// Cheaply verify that this source still looks like an append-only
     /// continuation of an older mapping. Sampling both ends catches normal
     /// log rotation without rescanning a multi-gigabyte prefix.
+    /// Transcoded offsets require a fresh index when a snapshot changes.
     pub fn preserves_prefix(&self, previous: &Self) -> bool {
         const SAMPLE_BYTES: usize = 64 * 1024;
 
-        if self.len < previous.len {
+        if self.is_transcoded() || previous.is_transcoded() || self.len() < previous.len() {
             return false;
         }
         let old = previous.data();
@@ -332,6 +360,124 @@ impl FileSource {
         }
         let bytes = &data[s..e];
         self.encoding.decode_bytes(bytes)
+    }
+}
+
+fn looks_like_utf16le_log(data: &[u8]) -> bool {
+    if data.starts_with(b"\xEF\xBB\xBF")
+        || data.starts_with(b"\xFF\xFE")
+        || data.starts_with(b"\xFE\xFF")
+    {
+        return false;
+    }
+    // Look at the opening line. Later lines may contain isolated malformed
+    // bytes that shift the even/odd layout of the rest of the file.
+    let pairs = data
+        .chunks_exact(2)
+        .take(128)
+        .take_while(|pair| *pair != b"\n\0");
+    let (mut ascii, mut total) = (0, 0);
+    for pair in pairs {
+        total += 1;
+        if pair[1] == 0 && is_log_ascii(pair[0]) {
+            ascii += 1;
+        }
+    }
+    ascii >= 8 && ascii * 4 >= total * 3
+}
+
+fn is_log_ascii(byte: u8) -> bool {
+    byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t' | b'\r')
+}
+
+fn has_utf16le_ascii_prefix(data: &[u8]) -> bool {
+    data.get(..8).is_some_and(|prefix| {
+        prefix
+            .chunks_exact(2)
+            .all(|pair| pair[1] == 0 && is_log_ascii(pair[0]))
+    })
+}
+
+fn map_utf16le_as_utf8(data: &[u8]) -> io::Result<Mmap> {
+    let file = temporary_snapshot()?;
+    let mut output = BufWriter::with_capacity(256 * 1024, &file);
+    let mut scratch = [0; 64 * 1024];
+    let mut line_start = 0;
+    let mut batch_start = 0;
+    for lf in memchr_iter(b'\n', data) {
+        if data.get(lf + 1) != Some(&0) {
+            continue;
+        }
+        let next = lf + 2;
+        if (lf - line_start) % 2 != 0 {
+            // Recover alignment at a complete CRLF followed by another
+            // UTF-16LE log line. An arbitrary 0x0A inside a code unit isn't a break.
+            if lf < line_start + 2
+                || &data[lf - 2..lf] != b"\r\0"
+                || (next < data.len()
+                    && !data[next..].starts_with(b"\r\0\n\0")
+                    && !has_utf16le_ascii_prefix(&data[next..]))
+            {
+                continue;
+            }
+            write_utf16le(&data[batch_start..line_start], &mut scratch, &mut output)?;
+            let line = &data[line_start..lf - 2];
+            let shifted = (1..line.len())
+                .step_by(2)
+                .find(|&pos| has_utf16le_ascii_prefix(&line[pos..]))
+                .unwrap_or(line.len());
+            write_utf16le(&line[..shifted], &mut scratch, &mut output)?;
+            write_utf16le(&line[shifted..], &mut scratch, &mut output)?;
+            output.write_all(b"\r\n")?;
+            batch_start = next;
+        }
+        line_start = next;
+    }
+    write_utf16le(&data[batch_start..], &mut scratch, &mut output)?;
+    output.flush()?;
+    // SAFETY: Only this function can write the private snapshot. It is fully
+    // written before mapping, and the file is never modified after this point.
+    unsafe { Mmap::map(&file) }
+}
+
+fn write_utf16le(mut data: &[u8], scratch: &mut [u8], output: &mut impl Write) -> io::Result<()> {
+    let mut decoder = UTF_16LE.new_decoder_without_bom_handling();
+    loop {
+        let (result, read, written, _) = decoder.decode_to_utf8(data, scratch, true);
+        output.write_all(&scratch[..written])?;
+        if result == CoderResult::InputEmpty {
+            return Ok(());
+        }
+        data = &data[read..];
+    }
+}
+
+fn temporary_snapshot() -> io::Result<File> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    loop {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("logd-{}-{sequence}.tmp", std::process::id()));
+        match options.open(&path) {
+            Ok(file) => {
+                #[cfg(not(windows))]
+                std::fs::remove_file(path)?;
+                return Ok(file);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -405,6 +551,46 @@ mod tests {
     #[test]
     fn rejects_utf16() {
         assert!(detect_encoding(&[0xFF, 0xFE, 0x41, 0x00]).is_err());
+    }
+
+    #[test]
+    fn searches_bomless_utf16le_across_misaligned_lines() {
+        use crate::{scan_query_all, CompileOptions, LineIndex, Progress, Query, ScanOutcome};
+
+        fn wide(text: &str) -> impl Iterator<Item = u8> + '_ {
+            text.encode_utf16().flat_map(u16::to_le_bytes)
+        }
+
+        let directory =
+            std::env::temp_dir().join(format!("logd-utf16-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("main.txt");
+        let data = wide("--------- beginning of main\r\nvalid ̊઀ line\nshifted ")
+            .chain([b'+'])
+            .chain(wide("? [PDCoreFlow] 曝光🔍\r\nnext [PDCoreFlow]"))
+            .collect::<Vec<_>>();
+        std::fs::write(&path, &data).unwrap();
+
+        let source = FileSource::open(&path).unwrap();
+        assert_eq!(source.disk_len(), data.len() as u64);
+        assert!(source.is_transcoded());
+        assert_eq!(source.encoding(), Encoding::Utf8);
+        let index = LineIndex::build_full(source.data(), &Progress::default()).unwrap();
+        assert_eq!(index.total_lines, 4);
+        let query = Query::parse("\"PDcoreFlow\"", CompileOptions::default()).unwrap();
+        let outcome = scan_query_all(source.data(), &index, &query, &Progress::default());
+        assert!(matches!(outcome, Some(ScanOutcome::Matched(lines)) if lines == [2, 3]));
+        let mut spans = Vec::new();
+        index.line_spans(source.data(), 1, 3, &mut spans);
+        assert_eq!(source.decode(spans[0].0, spans[0].1), "valid ̊઀ line");
+        assert_eq!(
+            source.decode(spans[1].0, spans[1].1),
+            "shifted �? [PDCoreFlow] 曝光🔍"
+        );
+        assert_eq!(source.decode(spans[2].0, spans[2].1), "next [PDCoreFlow]");
+        drop(source);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]
