@@ -1,0 +1,116 @@
+# logd
+
+logd 是面向 Android logcat、相机 AE（自动曝光）调试和平台日志的桌面查看器。它支持在多个文件中搜索关键字、复用 TextAnalysisTool.NET 的 `.tat` 过滤规则，并通过 ADB 实时采集日志。大文件引擎按 50 GB 级日志设计，桌面界面和 JSON 命令行共用同一套索引和匹配逻辑。
+
+## 下载与运行
+
+| 平台 | 发布产物 | 启动方式 |
+| --- | --- | --- |
+| Windows x64 | `logd.exe`、MSI、便携 ZIP | 双击下载或解压得到的 `logd.exe`，或安装 MSI 后启动 |
+| macOS | DMG、便携 ZIP | 挂载 DMG 后将 `logd.app` 拖入「应用程序」，或在 ZIP 解压目录中运行 `./logd` |
+
+下载地址见 [GitHub Releases](https://github.com/965962591/logd/releases)。
+
+1. 从「文件 → 打开」选择日志，或把文件直接拖入窗口。每个日志在独立标签页中打开。
+2. 将仓库中的 `tat/ae_log.tat` 拖入窗口即可载入 AE 过滤规则。应用支持 `.tat` 导入和 `.logd` 配置读写，从 `.tat` 导入的规则默认保存为同名 `.logd`。
+3. 在标题栏输入 `tag:AeAlgo & level=I` 后回车，跨已打开文件搜索。`&` 表示 AND，`|` 表示 OR。点击搜索结果可跳回原始文件行。
+4. 要采集实时日志，在 Android 设备上启用 USB 调试，连接电脑并授权 ADB，然后点击标题栏的采集按钮。每台已授权设备的日志写入独立文件，位于程序目录下的 `cache/logs/`。
+
+## 功能
+
+| 功能 | 操作与结果 |
+| --- | --- |
+| 大文件阅读 | 多标签、按原始行号跳转、标记和复制。可手动切换编码，文件增长后可刷新。 |
+| 临时搜索 | 支持关键字、模糊搜索、字段联想和时间范围。结果按文件分组，可逐条导航。 |
+| 持久过滤 | 支持包含和排除、正则、大小写设置、当前文件或所有文件作用域，以及关键字和整行高亮。可切换到仅显示过滤结果并导出命中日志。 |
+| 正则表格 | 用命名捕获组将日志字段提取成列，可限定原始行号范围并导出 CSV。 |
+| 桌面设置 | 支持中英文、主题和可停靠面板。索引缓存、最近文件和布局存在程序目录的 `cache/` 下。 |
+
+## 命令行
+
+发布版 `logd` 同时提供 CLI。`info` 和 `config` 输出 JSON，`read`、`query`、`filter`、`suggest` 默认每行输出一个 JSON 对象（JSONL）。行号从 `1` 开始。Windows 下可在 PowerShell 中用管道接收 GUI 子系统程序的输出。
+
+```powershell
+.\logd.exe --help | Out-String
+.\logd.exe info .\ae.log | ConvertFrom-Json
+.\logd.exe query .\ae.log 'level=I and tag:AeAlgo' --max-lines 20 | Out-String
+.\logd.exe filter .\ae.log .\tat\ae_log.tat --max-lines 20 | Out-String
+```
+
+macOS 使用便携 ZIP 中的 `./logd`，或直接调用应用包中的 `logd.app/Contents/MacOS/logd`。完整命令与参数见 [CLI 文档](doc/CLI.md)。
+
+## 架构与项目结构
+
+两个 crate 位于同一个 Cargo workspace。`logd` 负责原生桌面窗口、用户交互与平台集成，`logd-core` 提供可独立测试的日志引擎。发布版 CLI 入口编译进 `logd`，实现放在 `logd-core/src/bin/logd-core.rs`，与桌面端共用引擎 API。
+
+```text
+.
+├── Cargo.toml / Cargo.lock        # Workspace 配置、构建 profile 和依赖锁文件
+├── crates/
+│   ├── logd-core/
+│   │   ├── src/                   # 文件映射、行索引、查询、筛选、视口算法和 CLI 实现
+│   │   └── examples/gen_big_log.rs # 合成 logcat 日志生成器
+│   └── logd/
+│       ├── src/                   # GPUI 应用、日志视图、ADB 采集、设置和更新
+│       ├── locales/               # 中英文翻译资源参考
+│       └── themes/                # 内置主题
+├── tat/                           # AE 过滤规则样例及兼容性测试夹具
+├── resources/                     # 随程序嵌入的 Windows/macOS ADB 文件
+├── public/                        # 应用图标和界面资源
+├── doc/                           # 设计、进度、CLI 和发布文档
+├── .github/workflows/release.yml   # 构建、打包和发布流程
+└── tmp_layout_probe/              # 独立的布局实验工程
+```
+
+- **读取与索引**。普通日志通过 `memmap2` 内存映射。引擎先为文件头建立索引供首屏使用，再用 Rayon 并行补齐索引。每 1,024 行保存一个字节偏移锚点。完整索引按源文件路径、大小和修改时间缓存在磁盘上。匹配启发式条件的无 BOM UTF-16LE 文件分批转为临时 UTF-8 映射。 [文件读取](crates/logd-core/src/source.rs) · [行索引](crates/logd-core/src/index.rs)
+- **搜索与筛选**。Aho–Corasick 合并字面量匹配，查询引擎按需计算字段和正则条件。桌面端独立维护临时搜索与配置过滤器的结果。 [查询引擎](crates/logd-core/src/query.rs) · [并行扫描](crates/logd-core/src/scan.rs)
+- **虚拟视口**。界面只构建可见行，以 `u64` 记录文件行号，以行内偏移定位滚动位置。切换过滤条件时，视图按原始文件行号保留选中的日志。 [视口计算](crates/logd-core/src/viewport.rs) · [文档状态](crates/logd-core/src/document.rs)
+
+## 从源码开发
+
+### 构建环境
+
+- 安装近期的 Rust stable 和 Cargo，项目使用 Rust 2021。发布工作流使用 stable，workspace 清单声明 `rust-version = "1.85"`，锁定的依赖也各自声明工具链要求。
+- Windows 使用 MSVC Rust 工具链，安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」和 Windows SDK。macOS 安装 Xcode Command Line Tools，可执行 `xcode-select --install`。
+- 首次构建需要访问 crates.io、GitHub 上的 Zed 源码以及 `Cargo.toml` 所列的 `gpui-component` Git 源。`Cargo.lock` 锁定 GPUI `0.2.2`（`d7b9b38`）和 `gpui-component` `0.5.2`（`f517e74`）。更新依赖时，`gpui` 和 `gpui_platform` 的源地址须与组件库引用的 Zed 源地址一致，避免 Cargo 解析出两套 GPUI 类型。
+
+### 启动、测试与构建
+
+在仓库根目录启动桌面程序。
+
+```sh
+cargo run --locked -p logd
+```
+
+以下命令生成小样本并在启动时载入日志和过滤规则。生成器的大小参数以 GiB 计，把 `0.001` 改为 `1` 可生成约 1 GiB 的日志用于性能测试。
+
+```sh
+cargo run --locked --release -p logd-core --example gen_big_log -- 0.001 target/ae-demo.log
+cargo run --locked --release -p logd -- target/ae-demo.log tat/ae_log.tat
+```
+
+检查格式、运行测试和构建发布版，可使用以下命令。
+
+```sh
+cargo test --locked -p logd-core
+cargo check --locked -p logd
+cargo test --locked --workspace
+cargo fmt --all -- --check
+cargo build --locked --release -p logd
+```
+
+默认发布构建产物为 Windows 的 `target/release/logd.exe` 或 macOS 的 `target/release/logd`。测量大文件索引和查询性能时使用 `--release`，并记录文件大小、编码和冷缓存或热缓存条件。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `LOGD_ADB_PATH` | 指向自定义 `adb` 可执行文件。默认使用程序内置的 ADB。 |
+| `LOGD_LANG` | 指定启动语言，例如 `zh-CN` 或 `en-US`。 |
+| `LOGD_NO_AUTOUPDATE` | 设定后跳过启动时的自动更新。 |
+
+## 发布与维护
+
+发布工作流校验 `v<版本号>` 标签和 workspace 版本，使用 `cargo-packager` 生成 Windows x64 MSI 与 macOS DMG，并上传与目标架构匹配的便携 ZIP。更新根 `Cargo.toml` 的 workspace 版本并同步 `Cargo.lock` 后即可按工作流发布。 [.github/workflows/release.yml](.github/workflows/release.yml)
+
+- [设计方案](doc/PLAN.md)
+- [开发进度与性能记录](doc/PROGRESS.md)
+- [项目开发规则](.codex/rules/)

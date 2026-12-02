@@ -38,7 +38,7 @@ use logd_core::{
 
 use crate::i18n::{text, Key, Language};
 use crate::live_log::{LiveLogEvent, LiveLogService};
-use crate::log_view::LogView;
+use crate::log_view::{Loaded, LogView};
 use crate::theme;
 use crate::ui::dock::{
     logd_dock_area, register_logd_panels, FilterDragPreview, FilterPanel, LogPanel, MarkPanel,
@@ -325,6 +325,7 @@ enum MenuCommand {
 
 pub struct LogdApp {
     tabs: Vec<Tab>,
+    open_log_task: Option<Task<()>>,
     active: usize,
     filters: Vec<FilterSpec>,
     search_query: String,
@@ -570,6 +571,7 @@ impl LogdApp {
 
         let mut this = Self {
             tabs: Vec::new(),
+            open_log_task: None,
             active: 0,
             filters: Vec::new(),
             search_query: String::new(),
@@ -638,7 +640,9 @@ impl LogdApp {
                     for event in events {
                         match event {
                             LiveLogEvent::DeviceReady { serial, path } => {
-                                this.open_log(&path, window, cx);
+                                if !this.select_open_log(&path, cx) {
+                                    this.finish_open_log(&path, LogView::load(&path), window, cx);
+                                }
                                 if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path)
                                 {
                                     tab.title = format!("ADB {serial}");
@@ -921,12 +925,52 @@ impl LogdApp {
     }
 
     fn open_log(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
-            self.set_active(index, cx);
-            self.remember_file(path);
+        if self.select_open_log(path, cx) {
             return;
         }
-        match LogView::load(path) {
+        let path = path.to_path_buf();
+        let previous = self.open_log_task.take();
+        self.open_log_task = Some(cx.spawn_in(window, async move |this, window| {
+            // Preserve the order of paths from a single drop or open dialog.
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            if this
+                .update_in(window, |this, _, cx| this.select_open_log(&path, cx))
+                .unwrap_or(true)
+            {
+                return;
+            }
+            let load_path = path.clone();
+            let loaded = window
+                .background_executor()
+                .spawn(async move { LogView::load(&load_path) })
+                .await;
+            _ = this.update_in(window, |this, window, cx| {
+                if !this.select_open_log(&path, cx) {
+                    this.finish_open_log(&path, loaded, window, cx);
+                }
+            });
+        }));
+    }
+
+    fn select_open_log(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| tab.path == path) else {
+            return false;
+        };
+        self.set_active(index, cx);
+        self.remember_file(path);
+        true
+    }
+
+    fn finish_open_log(
+        &mut self,
+        path: &Path,
+        loaded: anyhow::Result<Loaded>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match loaded {
             Ok(loaded) => {
                 let catalog_source = loaded.source.clone();
                 let catalog_encoding = catalog_source.encoding();
@@ -1231,18 +1275,43 @@ impl LogdApp {
             return;
         };
         let path = tab.path.clone();
-        match LogView::load(&path) {
+        let previous = tab.view.downgrade();
+        let load_path = path.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { LogView::load(&load_path) });
+        cx.spawn_in(window, async move |this, window| {
+            let loaded = task.await;
+            _ = this.update_in(window, |this, window, cx| {
+                let Some(index) = this.tabs.iter().position(|tab| tab.view == previous) else {
+                    return;
+                };
+                this.finish_refresh_log(index, &path, loaded, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_refresh_log(
+        &mut self,
+        index: usize,
+        path: &Path,
+        loaded: anyhow::Result<Loaded>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match loaded {
             Ok(loaded) => {
                 let catalog_source = loaded.source.clone();
                 let catalog_encoding = catalog_source.encoding();
                 let view = cx.new(|cx| LogView::new(loaded, self.language, window, cx));
                 self.observe_log_view(&view, cx);
-                self.apply_filters_to_view(self.active, &view, cx);
+                self.apply_filters_to_view(index, &view, cx);
                 self.apply_search_to_view(&view, cx);
-                self.tabs[self.active].view = view;
-                self.tabs[self.active].field_catalog = Arc::new(FieldCatalog::default());
+                self.tabs[index].view = view;
+                self.tabs[index].field_catalog = Arc::new(FieldCatalog::default());
                 self.build_field_catalog(
-                    path.clone(),
+                    path.to_path_buf(),
                     catalog_source,
                     catalog_encoding,
                     window,

@@ -183,7 +183,7 @@ fn cmd_info(args: &Args) -> Result<()> {
     print_json(&Info {
         path: source.path().display().to_string(),
         file_name: source.file_name(),
-        bytes: source.len(),
+        bytes: source.disk_len(),
         encoding: source.encoding().label().into(),
         bom_bytes: source.bom_len(),
         lines: index.total_lines,
