@@ -62,9 +62,107 @@ macOS 使用便携 ZIP 中的 `./logd`，或直接调用应用包中的 `logd.ap
 └── tmp_layout_probe/              # 独立的布局实验工程
 ```
 
-- **读取与索引**。普通日志通过 `memmap2` 内存映射。引擎先为文件头建立索引供首屏使用，再用 Rayon 并行补齐索引。每 1,024 行保存一个字节偏移锚点。完整索引按源文件路径、大小和修改时间缓存在磁盘上。匹配启发式条件的无 BOM UTF-16LE 文件分批转为临时 UTF-8 映射。 [文件读取](crates/logd-core/src/source.rs) · [行索引](crates/logd-core/src/index.rs)
-- **搜索与筛选**。Aho–Corasick 合并字面量匹配，查询引擎按需计算字段和正则条件。桌面端独立维护临时搜索与配置过滤器的结果。 [查询引擎](crates/logd-core/src/query.rs) · [并行扫描](crates/logd-core/src/scan.rs)
-- **虚拟视口**。界面只构建可见行，以 `u64` 记录文件行号，以行内偏移定位滚动位置。切换过滤条件时，视图按原始文件行号保留选中的日志。 [视口计算](crates/logd-core/src/viewport.rs) · [文档状态](crates/logd-core/src/document.rs)
+## 功能实现流程
+
+### 大文件打开、索引与虚拟滚动
+
+```mermaid
+flowchart TD
+    Open["打开或拖入日志"] --> Source["内存映射文件并识别编码"]
+    Source --> Cache{"可复用完整行索引？"}
+    Cache -->|是| View["显示标签页中的可见行"]
+    Cache -->|否| Head["建立文件头索引"]
+    Head --> View
+    Head -->|尚未索引完整文件| Full["后台并行构建完整行索引"]
+    Full --> Refresh["更新视口和已有搜索、筛选结果"]
+    Refresh --> View
+    Navigate["跳转到指定行或点击标记"] -->|按原始行号定位| View
+```
+
+稀疏索引每 1,024 行记录一个字节偏移。普通日志的完整索引按路径、大小和修改时间缓存。匹配启发式条件的无 BOM UTF-16LE 日志会分批转成临时 UTF-8 映射。视口用 `u64` 行号和行内像素偏移定位，可在筛选切换后保留点击的原始日志行。 [文件读取](crates/logd-core/src/source.rs) · [行索引](crates/logd-core/src/index.rs) · [视口计算](crates/logd-core/src/viewport.rs) · [文档状态](crates/logd-core/src/document.rs)
+
+### 临时搜索、持久过滤与日志导出
+
+```mermaid
+flowchart TD
+    Search["提交标题栏搜索"] --> Query["按文件编码编译查询表达式"]
+    Config["导入配置或编辑过滤器"] --> Matcher["按作用域编译包含和排除规则"]
+    Query --> SearchScan["后台扫描所有打开的文件"]
+    Matcher --> FilterScan["后台扫描适用的文件"]
+    SearchScan --> SearchHits["搜索命中行"]
+    FilterScan --> FilterHits["过滤命中行和计数"]
+    SearchHits --> Results["按文件分组显示搜索结果"]
+    SearchHits --> View["更新日志高亮和过滤视图"]
+    FilterHits --> View
+    FilterHits -->|选择导出| File["按原始行号写入日志副本"]
+    Config -->|选择保存| Save["写入 .logd 配置"]
+```
+
+查询引擎用 Aho–Corasick 合并字面量匹配，并按需计算字段和正则条件。临时搜索与配置过滤器各自保存命中结果，两路扫描都可取消旧任务。 [查询引擎](crates/logd-core/src/query.rs) · [并行扫描](crates/logd-core/src/scan.rs) · [桌面搜索与导出](crates/logd/src/log_view.rs)
+
+### ADB 实时采集
+
+```mermaid
+flowchart TD
+    Start["开始采集"] --> Devices["选择内置或自定义 ADB 并枚举已授权设备"]
+    Devices -->|无已授权设备| Error["显示采集错误"]
+    Devices -->|每台设备| File["创建独立的日志文件"]
+    File --> Tab["打开设备对应的日志标签页"]
+    File --> Logcat["启动 adb logcat -v threadtime"]
+    Logcat --> Batch["通过有界队列汇集日志并批量追加"]
+    Batch --> Refresh["检测文件增长并增量更新索引"]
+    Tab --> Refresh
+    Stop["停止采集"] --> Finish["终止采集子进程并写完剩余日志"]
+```
+
+实时日志沿用普通文件的阅读流程。文件仅追加时，视图复用已有索引并重扫变化的尾部。 [ADB 采集服务](crates/logd/src/live_log.rs) · [日志刷新](crates/logd/src/log_view.rs)
+
+### 正则表格与 CSV 导出
+
+```mermaid
+flowchart TD
+    Input["获取当前日志和表格输入"] --> Pattern{"是否填写正则？"}
+    Pattern -->|是| Scan["编译正则并行扫描指定行号范围"]
+    Scan --> Columns["用捕获组生成列，保留匹配的原始行号"]
+    Pattern -->|留空且以 JSON 对象或数组开头| Json["从 JSON 提取字段和记录"]
+    Columns --> Table["更新表格"]
+    Json --> Table
+    Table -->|选择导出| Csv["按当前列名和数据写入 CSV"]
+```
+
+[表格提取](crates/logd/src/regex_table.rs) · [面板与 CSV 导出](crates/logd/src/ui/dock.rs)
+
+### 主题、语言与布局
+
+```mermaid
+flowchart TD
+    Start["启动桌面程序"] --> Load["读取主题、布局与历史记录"]
+    Start --> Language["根据 LOGD_LANG 或 LANG 选择语言"]
+    Load --> View["建立 GPUI 窗口与停靠面板"]
+    Language --> View
+    Change["切换主题或调整停靠布局"] --> Apply["应用到当前窗口"]
+    Apply --> Save["将主题或布局写入程序目录下的 cache"]
+```
+
+[桌面应用](crates/logd/src/app.rs) · [本地设置](crates/logd/src/settings.rs) · [语言选择](crates/logd/src/i18n.rs)
+
+### CLI 命令分发
+
+```mermaid
+flowchart TD
+    Args["logd 收到命令行参数"] --> Dispatch{"首参数是 CLI 命令或帮助？"}
+    Dispatch -->|否| Desktop["启动桌面窗口并加载传入路径"]
+    Dispatch -->|是| Command["解析子命令和选项"]
+    Command -->|info / read / query / filter| Index["映射日志，建立行索引并执行操作"]
+    Command -->|suggest| Suggest["对日志采样并生成字段联想"]
+    Command -->|config| Config["读取 .tat 或 .logd 配置"]
+    Index --> Output["向标准输出写入 JSON 或 JSONL"]
+    Suggest --> Output
+    Config --> Output
+    Command -->|帮助| Help["打印帮助文本"]
+```
+
+[程序入口](crates/logd/src/main.rs) · [CLI 实现](crates/logd-core/src/bin/logd-core.rs)
 
 ## 从源码开发
 
