@@ -107,6 +107,26 @@ pub enum Key {
     ShowSearchResults,
     HideSearchResults,
     RegexTable,
+    LogTemplates,
+    TemplateStart,
+    TemplateNeedFile,
+    TemplateIdle,
+    TemplateRunning,
+    TemplateCancelled,
+    TemplateFailed,
+    TemplateNoMatches,
+    TemplateCoverage,
+    TemplateOnlyFilters,
+    TemplateFrequencyFloor,
+    TemplateNoRepeats,
+    TemplateTag,
+    TemplatePattern,
+    TemplateCount,
+    TemplateShare,
+    TemplateFirst,
+    TemplateLast,
+    TemplateSampleHint,
+    TemplateNoTag,
     ShowRegexTable,
     HideRegexTable,
     Marks,
@@ -153,6 +173,17 @@ pub enum Key {
     CloseTabsBefore,
     CloseTabsAfter,
     CloseAllTabs,
+}
+
+pub fn text_args(
+    key: Key,
+    lang: Language,
+    args: impl IntoIterator<Item = (&'static str, u64)>,
+) -> String {
+    args.into_iter()
+        .fold(text(key, lang).to_owned(), |message, (name, value)| {
+            message.replace(&format!("{{{name}}}"), &value.to_string())
+        })
 }
 
 pub fn text(key: Key, lang: Language) -> &'static str {
@@ -313,6 +344,52 @@ pub fn text(key: Key, lang: Language) -> &'static str {
         (Key::HideSearchResults, Language::EnUs) => "Hide Search Results",
         (Key::RegexTable, Language::ZhCn) => "正则表格",
         (Key::RegexTable, Language::EnUs) => "Regex Table",
+        (Key::LogTemplates, Language::ZhCn) => "日志模板",
+        (Key::LogTemplates, Language::EnUs) => "Log Templates",
+        (Key::TemplateStart, Language::ZhCn) => "开始分析",
+        (Key::TemplateStart, Language::EnUs) => "Start Analysis",
+        (Key::TemplateNeedFile, Language::ZhCn) => "请先打开日志文件。",
+        (Key::TemplateNeedFile, Language::EnUs) => "Open a log file first.",
+        (Key::TemplateIdle, Language::ZhCn) => "扫描当前文件，只显示重复出现的模板。",
+        (Key::TemplateIdle, Language::EnUs) => "Scan the current file for recurring templates.",
+        (Key::TemplateRunning, Language::ZhCn) => "全文件分析中：{percent}%（累计读取 {bytes} / {total} 字节）",
+        (Key::TemplateRunning, Language::EnUs) => "Analyzing full file: {percent}% ({bytes} / {total} bytes read)",
+        (Key::TemplateCancelled, Language::ZhCn) => "已取消日志模板分析。",
+        (Key::TemplateCancelled, Language::EnUs) => "Log template analysis cancelled.",
+        (Key::TemplateFailed, Language::ZhCn) => "日志模板分析失败。",
+        (Key::TemplateFailed, Language::EnUs) => "Log template analysis failed.",
+        (Key::TemplateNoMatches, Language::ZhCn) => "未找到可分析的日志。",
+        (Key::TemplateNoMatches, Language::EnUs) => "No analyzable log entries.",
+        (Key::TemplateCoverage, Language::ZhCn) => {
+            "已扫描全文件：{lines} 行（{bytes} 字节），分析 {count} 行；{truncated} 条超长行按前缀分析。"
+        }
+        (Key::TemplateCoverage, Language::EnUs) => {
+            "Scanned full file: {lines} lines ({bytes} bytes); analyzed {count}, including {truncated} long lines by prefix."
+        }
+        (Key::TemplateOnlyFilters, Language::ZhCn) => "仅分析过滤命中",
+        (Key::TemplateOnlyFilters, Language::EnUs) => "Use enabled filters",
+        (Key::TemplateFrequencyFloor, Language::ZhCn) => "次数已按全文件复核；出现少于 {count} 次的模板可能未列出。",
+        (Key::TemplateFrequencyFloor, Language::EnUs) => "Counts verified across the file; templates occurring fewer than {count} times may be omitted.",
+        (Key::TemplateNoRepeats, Language::ZhCn) => "没有保留可显示的重复模板。",
+        (Key::TemplateNoRepeats, Language::EnUs) => "No recurring templates to show.",
+        (Key::TemplateTag, Language::ZhCn) => "标签",
+        (Key::TemplateTag, Language::EnUs) => "Tag",
+        (Key::TemplatePattern, Language::ZhCn) => "模板",
+        (Key::TemplatePattern, Language::EnUs) => "Template",
+        (Key::TemplateCount, Language::ZhCn) => "次数",
+        (Key::TemplateCount, Language::EnUs) => "Count",
+        (Key::TemplateShare, Language::ZhCn) => "占比",
+        (Key::TemplateShare, Language::EnUs) => "Share",
+        (Key::TemplateFirst, Language::ZhCn) => "首次行号",
+        (Key::TemplateFirst, Language::EnUs) => "First line",
+        (Key::TemplateLast, Language::ZhCn) => "末次行号",
+        (Key::TemplateLast, Language::EnUs) => "Last line",
+        (Key::TemplateSampleHint, Language::ZhCn) => "样例（双击跳转原文）",
+        (Key::TemplateSampleHint, Language::EnUs) => {
+            "Samples (double-click to jump to the original line)"
+        }
+        (Key::TemplateNoTag, Language::ZhCn) => "—",
+        (Key::TemplateNoTag, Language::EnUs) => "—",
         (Key::ShowRegexTable, Language::ZhCn) => "显示正则表格",
         (Key::ShowRegexTable, Language::EnUs) => "Show Regex Table",
         (Key::HideRegexTable, Language::ZhCn) => "隐藏正则表格",

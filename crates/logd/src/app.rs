@@ -19,7 +19,7 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPick
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::dock::{
-    panel_handle, DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement,
+    panel_handle, DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, InsertTarget,
 };
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::link::Link;
@@ -29,10 +29,11 @@ use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_kit::component::tab::{Tab as UiTab, TabBar};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName,
-    InteractiveElementExt as _, Selectable as _, Sizable, WindowExt as _,
+    InteractiveElementExt as _, Placement, Selectable as _, Sizable, WindowExt as _,
 };
 use logd_core::{
-    fuzzy_score, Encoding, FieldCatalog, FilterScope, FilterSpec, HighlightMode, LogdFile, Query,
+    fuzzy_score, mine_log_templates, Encoding, FieldCatalog, FileSource, FilterScope, FilterSpec,
+    HighlightMode, LogTemplateReport, LogdFile, MatcherSet, Progress as ScanProgress, Query,
     TatFile,
 };
 
@@ -41,8 +42,8 @@ use crate::live_log::{LiveLogEvent, LiveLogService};
 use crate::log_view::{filter_keyword, AddFilterFromSelection, Loaded, LogView};
 use crate::theme;
 use crate::ui::dock::{
-    logd_dock_area, register_logd_panels, FilterDragPreview, FilterPanel, LogPanel, MarkPanel,
-    RegexTablePanel, SearchResultsPanel,
+    logd_dock_area, register_logd_panels, FilterDragPreview, FilterPanel, LogPanel,
+    LogTemplatesPanel, MarkPanel, RegexTablePanel, SearchResultsPanel,
 };
 use crate::ui::title_bar;
 
@@ -51,6 +52,40 @@ struct Tab {
     title: String,
     path: PathBuf,
     field_catalog: Arc<FieldCatalog>,
+    templates: Option<TemplateJob>,
+    template_filtered: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum TemplateState {
+    Idle,
+    Running(Arc<ScanProgress>),
+    Done(Arc<LogTemplateReport>),
+    Cancelled,
+    Failed(Arc<str>),
+}
+
+struct TemplateJob {
+    generation: u64,
+    source: Arc<FileSource>,
+    encoding: Encoding,
+    filters: Vec<FilterSpec>,
+    state: TemplateState,
+}
+
+impl TemplateJob {
+    fn current_for(&self, view: &LogView) -> bool {
+        let doc = view.doc();
+        Arc::ptr_eq(&self.source, doc.source()) && self.encoding == doc.encoding()
+    }
+}
+
+impl Drop for TemplateJob {
+    fn drop(&mut self) {
+        if let TemplateState::Running(progress) = &self.state {
+            progress.cancel();
+        }
+    }
 }
 
 /// A line shown in the Mark dock. The path and file-line pair remains stable
@@ -316,6 +351,7 @@ enum MenuCommand {
     ToggleFuzzySearch,
     ToggleFilters,
     ToggleSearchResults,
+    ToggleLogTemplates,
     AddFilter,
     EditFilter,
     DeleteFilter,
@@ -365,6 +401,8 @@ pub struct LogdApp {
     mark_panel: Entity<MarkPanel>,
     search_results_panel: Entity<SearchResultsPanel>,
     regex_table_panel: Entity<RegexTablePanel>,
+    log_templates_panel: Entity<LogTemplatesPanel>,
+    template_generation: u64,
     regex_table_pattern: Entity<InputState>,
     regex_table_range: Entity<InputState>,
     regex_table_refresh_task: Option<Task<()>>,
@@ -512,12 +550,14 @@ impl LogdApp {
         let mark_panel = cx.new(|cx| MarkPanel::new(app.clone(), cx));
         let search_results_panel = cx.new(|cx| SearchResultsPanel::new(app.clone(), cx));
         let regex_table_panel = cx.new(|cx| RegexTablePanel::new(app.clone(), window, cx));
+        let log_templates_panel = cx.new(|cx| LogTemplatesPanel::new(app.clone(), cx));
         register_logd_panels(
             &log_panel,
             &filter_panel,
             &mark_panel,
             &search_results_panel,
             &regex_table_panel,
+            &log_templates_panel,
             cx,
         );
 
@@ -555,6 +595,9 @@ impl LogdApp {
                 if dock.has_dock(placement) {
                     dock.set_dock_collapsible(placement, true, window, cx);
                 }
+            }
+            if log_templates_panel.read(cx).visible() {
+                Self::place_log_templates_dock(dock, &log_templates_panel, false, window, cx);
             }
         });
         let last_layout_state = Some(dock_area.read(cx).dump(cx));
@@ -628,6 +671,8 @@ impl LogdApp {
             mark_panel,
             search_results_panel,
             regex_table_panel,
+            log_templates_panel,
+            template_generation: 0,
             regex_table_pattern,
             regex_table_range,
             regex_table_refresh_task: None,
@@ -1005,8 +1050,11 @@ impl LogdApp {
                         .unwrap_or_else(|| path.display().to_string()),
                     path: path.to_path_buf(),
                     field_catalog: Arc::new(FieldCatalog::default()),
+                    templates: None,
+                    template_filtered: false,
                 });
                 self.active = tab_index;
+                self.notify_log_templates(cx);
                 self.tab_scroll.scroll_to_item(tab_index);
                 self.apply_filters_to_view(tab_index, &view, cx);
                 self.apply_search_to_view(&view, cx);
@@ -1232,6 +1280,16 @@ impl LogdApp {
         )
         .detach();
         cx.observe(view, |this, view, cx| {
+            if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.view == view) {
+                if tab
+                    .templates
+                    .as_ref()
+                    .is_some_and(|job| !job.current_for(view.read(cx)))
+                {
+                    tab.templates = None;
+                    this.notify_log_templates(cx);
+                }
+            }
             if this.show_filter_match_position && this.active_view() == Some(&view) {
                 view.update(cx, LogView::prepare_filter_match_position);
             }
@@ -1347,6 +1405,8 @@ impl LogdApp {
                 self.apply_filters_to_view(index, &view, cx);
                 self.apply_search_to_view(&view, cx);
                 self.tabs[index].view = view;
+                self.tabs[index].templates = None;
+                self.notify_log_templates(cx);
                 self.tabs[index].field_catalog = Arc::new(FieldCatalog::default());
                 self.build_field_catalog(
                     path.to_path_buf(),
@@ -1378,6 +1438,7 @@ impl LogdApp {
             }
         }
         self.active = index;
+        self.notify_log_templates(cx);
         self.tab_scroll.scroll_to_item(index);
         let view = self.tabs[index].view.clone();
         // Reapply even when the view is not dirty: a current-file filter
@@ -1403,6 +1464,7 @@ impl LogdApp {
         let active_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
         let removed_active = index == self.active;
         self.tabs.remove(index);
+        self.notify_log_templates(cx);
         if self.tabs.is_empty() {
             self.active = 0;
         } else if removed_active {
@@ -1447,6 +1509,7 @@ impl LogdApp {
     fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
         self.tabs.clear();
         self.active = 0;
+        self.notify_log_templates(cx);
         self.notify_search_results(cx);
         cx.notify();
     }
@@ -1525,6 +1588,18 @@ impl LogdApp {
     }
 
     fn filters_changed(&mut self, cx: &mut Context<Self>) {
+        let effective = self.template_filters();
+        for tab in &mut self.tabs {
+            if tab.template_filtered
+                && tab
+                    .templates
+                    .as_ref()
+                    .is_some_and(|job| job.filters != effective)
+            {
+                tab.templates = None;
+            }
+        }
+        self.notify_log_templates(cx);
         let refresh_all = self.has_multi_file_filter_results()
             || self
                 .tabs
@@ -1919,6 +1994,8 @@ impl LogdApp {
         if view.read(cx).doc().encoding() == encoding {
             return;
         }
+        self.tabs[self.active].templates = None;
+        self.notify_log_templates(cx);
         let filters = self.filters_for_tab(self.active);
         let search_query = self.search_query.clone();
         let search_keywords = self.search_keywords.clone();
@@ -2354,6 +2431,306 @@ impl LogdApp {
             .update(cx, |input, cx| input.set_value(next, window, cx));
     }
 
+    pub(crate) fn show_log_templates(
+        &mut self,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.log_templates_panel
+            .update(cx, |panel, cx| panel.set_visible(show, cx));
+        if show {
+            self.dock_area.update(cx, |dock, cx| {
+                Self::place_log_templates_dock(dock, &self.log_templates_panel, true, window, cx);
+            });
+        }
+        self.normalize_hidden_dock_panels(window, cx);
+        let dock_area = self.dock_area.clone();
+        self.schedule_layout_save(&dock_area, window, cx);
+        cx.notify();
+    }
+
+    // The last visible panel in an outer GPUI dock cannot be dragged. Place new
+    // template panels in a separate center split; migrate only locked old layouts.
+    fn place_log_templates_dock(
+        dock: &mut DockArea,
+        panel: &Entity<LogTemplatesPanel>,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<DockArea>,
+    ) {
+        let panel = panel_handle(panel.clone());
+        let id = panel.panel_id(cx);
+        let existing = [
+            DockPlacement::Center,
+            DockPlacement::Bottom,
+            DockPlacement::Left,
+            DockPlacement::Right,
+        ]
+        .into_iter()
+        .find(|&placement| {
+            dock.layout(placement)
+                .is_some_and(|tree| tree.find_panel_node(id).is_some())
+        });
+        let locked_dock = existing.filter(|&position| {
+            position != DockPlacement::Center
+                && dock.layout(position).is_some_and(|tree| {
+                    tree.panels()
+                        .filter_map(|id| dock.panel(id))
+                        .filter(|panel| panel.visible(cx))
+                        .count()
+                        <= 1
+                })
+        });
+        if existing.is_none() && !reveal {
+            return;
+        }
+        if existing.is_none() {
+            dock.add_panel_view(panel, DockPlacement::Center, None, window, cx);
+        }
+        if existing.is_none() || locked_dock.is_some() {
+            if let Some(root) = dock
+                .layout(DockPlacement::Center)
+                .map(|tree| tree.root().id())
+            {
+                dock.move_panel(
+                    id,
+                    InsertTarget::Split {
+                        node: root,
+                        placement: Placement::Bottom,
+                        size: Some(px(280.)),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            if let Some(old) = locked_dock {
+                if dock
+                    .layout(old)
+                    .is_some_and(|tree| tree.panels().next().is_none())
+                {
+                    dock.remove_dock(old, window, cx);
+                }
+            }
+        }
+        if reveal {
+            if let Some(position) = existing.filter(|&position| position != DockPlacement::Center) {
+                if dock
+                    .layout(position)
+                    .is_some_and(|tree| tree.find_panel_node(id).is_some())
+                    && !dock.is_dock_open(position)
+                {
+                    dock.toggle_dock(position, window, cx);
+                }
+            }
+            dock.select_panel(id, window, cx);
+        }
+    }
+
+    fn notify_log_templates(&self, cx: &mut App) {
+        self.log_templates_panel.update(cx, |_, cx| cx.notify());
+    }
+
+    // The active tab is the current-file scope at launch; changing the active tab alone
+    // does not change a previously captured analysis of another tab.
+    fn template_filters(&self) -> Vec<FilterSpec> {
+        self.filters
+            .iter()
+            .filter(|filter| filter.is_active())
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn log_template_state(
+        &self,
+        cx: &App,
+    ) -> Option<(EntityId, u64, bool, TemplateState)> {
+        let tab = self.tabs.get(self.active)?;
+        let job = tab
+            .templates
+            .as_ref()
+            .filter(|job| job.current_for(tab.view.read(cx)));
+        Some(match job {
+            Some(job) => (
+                tab.view.entity_id(),
+                job.generation,
+                tab.template_filtered,
+                job.state.clone(),
+            ),
+            None => (
+                tab.view.entity_id(),
+                0,
+                tab.template_filtered,
+                TemplateState::Idle,
+            ),
+        })
+    }
+
+    pub(crate) fn set_log_templates_filtered(&mut self, filtered: bool, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if tab.template_filtered != filtered {
+                tab.template_filtered = filtered;
+                tab.templates = None;
+                self.notify_log_templates(cx);
+            }
+        }
+    }
+
+    /// Starts bounded, local analysis for the active source and its approved filters.
+    pub(crate) fn start_log_templates(&mut self, cx: &mut Context<Self>) {
+        let filters = if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.template_filtered)
+        {
+            self.template_filters()
+        } else {
+            Vec::new()
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let doc = tab.view.read(cx).doc();
+        if tab.templates.as_ref().is_some_and(|job| {
+            job.current_for(tab.view.read(cx)) && matches!(job.state, TemplateState::Running(_))
+        }) {
+            return;
+        }
+        let source = doc.source().clone();
+        let encoding = doc.encoding();
+        let view_id = tab.view.entity_id();
+        self.template_generation += 1;
+        let generation = self.template_generation;
+        let progress = Arc::new(ScanProgress::default());
+        tab.templates = Some(TemplateJob {
+            generation,
+            source: source.clone(),
+            encoding,
+            filters: filters.clone(),
+            state: TemplateState::Running(progress.clone()),
+        });
+        self.notify_log_templates(cx);
+
+        let worker = cx.background_executor().spawn(async move {
+            match MatcherSet::new(filters, encoding) {
+                Ok(matcher) => mine_log_templates(&source, encoding, &matcher, &progress)
+                    .map_or(TemplateState::Cancelled, |report| {
+                        TemplateState::Done(Arc::new(report))
+                    }),
+                Err(error) => TemplateState::Failed(format!("{error:#}").into()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            _ = this.update(cx, |this, cx| {
+                let Some(tab) = this
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.view.entity_id() == view_id)
+                else {
+                    return;
+                };
+                let Some(job) = &mut tab.templates else {
+                    return;
+                };
+                if job.generation == generation
+                    && job.current_for(tab.view.read(cx))
+                    && matches!(job.state, TemplateState::Running(_))
+                {
+                    job.state = result;
+                    this.notify_log_templates(cx);
+                }
+            });
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let running = this
+                .update(cx, |this, cx| {
+                    let running = this
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.view.entity_id() == view_id)
+                        .and_then(|tab| tab.templates.as_ref())
+                        .is_some_and(|job| {
+                            job.generation == generation
+                                && matches!(job.state, TemplateState::Running(_))
+                        });
+                    if running
+                        && this
+                            .active_view()
+                            .is_some_and(|view| view.entity_id() == view_id)
+                        && this.log_templates_panel.read(cx).visible()
+                    {
+                        this.notify_log_templates(cx);
+                    }
+                    running
+                })
+                .unwrap_or(false);
+            if !running {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_log_templates(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self
+            .tabs
+            .get_mut(self.active)
+            .and_then(|tab| tab.templates.as_mut())
+        {
+            if let TemplateState::Running(progress) = &job.state {
+                progress.cancel();
+                job.state = TemplateState::Cancelled;
+                self.notify_log_templates(cx);
+            }
+        }
+    }
+
+    fn template_sample_view(
+        &self,
+        id: EntityId,
+        generation: u64,
+        cx: &App,
+    ) -> Option<&Entity<LogView>> {
+        let tab = self.tabs.get(self.active)?;
+        let job = tab.templates.as_ref()?;
+        (tab.view.entity_id() == id
+            && job.generation == generation
+            && job.current_for(tab.view.read(cx))
+            && matches!(job.state, TemplateState::Done(_)))
+        .then_some(&tab.view)
+    }
+
+    pub(crate) fn read_template_sample(
+        &self,
+        id: EntityId,
+        generation: u64,
+        line: u64,
+        cx: &App,
+    ) -> Option<String> {
+        self.template_sample_view(id, generation, cx)?
+            .read(cx)
+            .doc()
+            .line_text(line)
+    }
+
+    pub(crate) fn goto_template_sample(
+        &mut self,
+        id: EntityId,
+        generation: u64,
+        line: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.template_sample_view(id, generation, cx).cloned() {
+            view.update(cx, |view, cx| view.reveal_search_result(line, cx));
+        }
+    }
+
     pub(crate) fn remove_regex_table_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.regex_table_pattern.read(cx).value().to_string();
         let next = self.regex_table_panel.update(cx, |panel, cx| {
@@ -2467,6 +2844,10 @@ impl LogdApp {
                 let visible = self.search_results_panel.read(cx).visible();
                 self.show_search_results(!visible, window, cx)
             }
+            MenuCommand::ToggleLogTemplates => {
+                let visible = self.log_templates_panel.read(cx).visible();
+                self.show_log_templates(!visible, window, cx);
+            }
             MenuCommand::AddFilter => self.begin_add_filter(window, cx),
             MenuCommand::EditFilter => self.begin_edit_filter(window, cx),
             MenuCommand::DeleteFilter => self.delete_selected_filter(cx),
@@ -2562,6 +2943,7 @@ impl LogdApp {
         let recent = self.recent_files.clone();
         let selected = self.selected_filter.is_some();
         let has_view = self.active_view().is_some();
+        let templates_visible = self.log_templates_panel.read(cx).visible();
         let can_export = self
             .active_view()
             .is_some_and(|view| view.read(cx).can_export());
@@ -2713,6 +3095,14 @@ impl LogdApp {
                 move |menu, window, cx| {
                     let language_app = app.clone();
                     let copy_app = app.clone();
+                    let template_app = app.clone();
+                    let menu = menu.item(
+                        PopupMenuItem::new(text(Key::LogTemplates, lang))
+                            .checked(templates_visible)
+                            .on_click(window.listener_for(&template_app, |this, _, window, cx| {
+                                this.dispatch(MenuCommand::ToggleLogTemplates, window, cx)
+                            })),
+                    );
                     let menu = menu.item(
                         PopupMenuItem::new(text(Key::Copy, lang))
                             .disabled(!has_view)

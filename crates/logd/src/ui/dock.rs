@@ -29,10 +29,15 @@ use crate::i18n::{text, Key, Language};
 use crate::regex_table::{extract_source, parse_line_range, RecordTable};
 use crate::theme;
 
+#[path = "log_templates.rs"]
+mod log_templates;
+pub use log_templates::LogTemplatesPanel;
+
 pub const WORKSPACE_PANEL: &str = "logd.workspace";
 pub const FILTER_PANEL: &str = "logd.filters";
 pub const SEARCH_RESULTS_PANEL: &str = "logd.search-results";
 pub const REGEX_TABLE_PANEL: &str = "logd.regex-table";
+pub const LOG_TEMPLATES_PANEL: &str = "logd.log-templates";
 pub const MARK_PANEL: &str = "logd.marks";
 const FILTER_COLUMN_WIDTH: f32 = 360.;
 const EXPORT_ICON: &[u8] = include_bytes!(concat!(
@@ -169,6 +174,7 @@ fn close_tool_panel_button(
                 MARK_PANEL => app.show_mark_panel(false, window, cx),
                 SEARCH_RESULTS_PANEL => app.show_search_results(false, window, cx),
                 REGEX_TABLE_PANEL => app.show_regex_table(false, window, cx),
+                LOG_TEMPLATES_PANEL => app.show_log_templates(false, window, cx),
                 _ => {}
             })
             .ok();
@@ -310,7 +316,11 @@ impl TabGroupRenderer for LogdTabGroupSkin {
             }
             [ix] if matches!(
                 group.panels()[*ix].panel_name(cx),
-                FILTER_PANEL | MARK_PANEL | SEARCH_RESULTS_PANEL | REGEX_TABLE_PANEL
+                FILTER_PANEL
+                    | MARK_PANEL
+                    | SEARCH_RESULTS_PANEL
+                    | REGEX_TABLE_PANEL
+                    | LOG_TEMPLATES_PANEL
             ) =>
             {
                 self.render_tool_panel_title(group, *ix, window, cx)
@@ -354,6 +364,7 @@ pub fn register_logd_panels(
     marks: &Entity<MarkPanel>,
     search_results: &Entity<SearchResultsPanel>,
     regex_table: &Entity<RegexTablePanel>,
+    log_templates: &Entity<LogTemplatesPanel>,
     cx: &mut App,
 ) {
     register_panel(cx, WORKSPACE_PANEL, {
@@ -394,6 +405,15 @@ pub fn register_logd_panels(
                 regex_table.update(cx, |panel, cx| panel.set_visible(visible, cx));
             }
             panel_handle(regex_table.clone())
+        }
+    });
+    register_panel(cx, LOG_TEMPLATES_PANEL, {
+        let log_templates = log_templates.clone();
+        move |context, _, cx| {
+            if let Some(visible) = restored_visibility(context.info()) {
+                log_templates.update(cx, |panel, cx| panel.set_visible(visible, cx));
+            }
+            panel_handle(log_templates.clone())
         }
     });
 }

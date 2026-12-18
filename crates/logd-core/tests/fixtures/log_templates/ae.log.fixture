@@ -1,0 +1,9 @@
+01-02 03:04:05.000  1234  5678 D AeAlgo : ae_update frame=120 exp=8333 gain=1.5 state=CONVERGED
+01-02 03:04:06.000  2234  6678 D AeAlgo : ae_update frame=121 exp=9000 gain=1.7 state=CONVERGED
+01-02 03:04:07.000  1234  5678 D AeAlgo : ae_update frame=122 exp=9000 gain=1.7 state=SEARCHING
+01-02 03:04:08.000  1234  5678 D AeOther : ae_update frame=120 exp=8333 gain=1.5 state=CONVERGED
+01-02 03:04:09.000  1234  5678 E AeAlgo : ae_error sensor action=restart error=TIMEOUT
+01-02 03:04:10.000  1234  5678 E AeAlgo : ae_error sensor action=restart error=INVALID
+01-02 03:04:11.000  1234  5678 D AeAlgo : ae_reset frame=120 exp=8333 gain=1.5 state=CONVERGED
+plain buffered value 5 items
+plain buffered value 6 items

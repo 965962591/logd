@@ -6,6 +6,7 @@ pub mod autocomplete;
 pub mod cache;
 pub mod document;
 pub mod index;
+mod log_templates;
 pub mod logd;
 pub mod logline;
 pub mod matcher;
@@ -24,6 +25,7 @@ pub use autocomplete::{
 };
 pub use document::{Document, RenderRow};
 pub use index::{ChunkIndex, LineIndex, ANCHOR_STRIDE};
+pub use log_templates::{mine_log_templates, LogTemplate, LogTemplateReport};
 pub use logd::LogdFile;
 pub use logline::{Level, LogLine, Ts};
 pub use matcher::{FilterScope, FilterSpec, HighlightMode, MatcherSet, Span, Verdict};

@@ -1,0 +1,9 @@
+M5C6DFE 12-17 18:46:56.829  958 2616 D MI-SF : updateScene: module = 276 (fps_switch_reason), value = 3, pkg = reason, Vrr = 1
+M5C6DFF 12-17 18:46:56.829  958 2616 D MI-SF : updateScene: module = 278 (fps_switch_reason), value = 8, pkg = reason, Vrr = 2
+M5C6E03 12-17 18:46:56.830 10115 20890 D mali_gralloc: register: id=38200001c0, handle=0xb4000072d18a0c30, importpid=10115
+M5C6E05 12-17 18:46:56.831   958  1173 D mali_gralloc: register: id=38200001d2, handle=0xb400007d9e64070, importpid=958
+M5C6E06 12-17 18:46:56.831   958  1178 D SurfaceFlinger: latency=-1.25ms Task#53 Camera2 refresh=60.0Hz
+M5C6E07 12-17 18:46:56.831   963  1178 D SurfaceFlinger: latency=2ms Task#800 Camera2 refresh=120Hz
+M5C6E08 12-17 18:46:56.831  1017  1578 D SurfaceFlinger: latency=2ms Task#801 Camera3 refresh=120Hz
+M5C6E09 12-17 18:46:56.832   958  2616 D Other : updateScene: module = 278 (fps_switch_reason), value = 8, pkg = reason, Vrr = 2
+M5C6E10 12-17 18:46:56.832 10204  2616 D MI-SF : updateScene: module = 280 (fps_switch_reason), value = 1, pkg = reason, Vrr = 3
