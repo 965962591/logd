@@ -165,6 +165,7 @@ pub struct LogView {
     error: Option<String>,
     from_cache: bool,
     selection: Option<LineSelection>,
+    result_selection: ResultSelection,
     selecting: bool,
     text_selection: Option<TextSelection>,
     text_selecting: bool,
@@ -195,6 +196,35 @@ struct LineSelection {
     // File identities survive changes to the filtered/search presentation.
     anchor_line: u64,
     active_line: u64,
+}
+
+#[derive(Default)]
+struct ResultSelection {
+    first: Option<u64>,
+    second: Option<u64>,
+}
+
+impl ResultSelection {
+    fn contains(&self, line: u64) -> bool {
+        self.first == Some(line) || self.second == Some(line)
+    }
+
+    fn pick(&mut self, line: u64) {
+        if self.second == Some(line) {
+            self.second = None;
+        } else if self.first == Some(line) {
+            self.first = self.second.take();
+        } else if self.first.is_none() || self.second.is_some() {
+            self.first = Some(line);
+            self.second = None;
+        } else {
+            self.second = Some(line);
+        }
+    }
+
+    fn pair(&self) -> Option<(u64, u64)> {
+        Some((self.first?, self.second?))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -309,6 +339,7 @@ impl LogView {
             error: None,
             from_cache: loaded.from_cache,
             selection: None,
+            result_selection: ResultSelection::default(),
             selecting: false,
             text_selection: None,
             text_selecting: false,
@@ -638,7 +669,14 @@ impl LogView {
                         this.last_filter_navigation = this.last_filter_navigation.filter(|nav| {
                             unchanged_before.is_some_and(|line| nav.file_line < line)
                         });
-                        this.doc.replace_source_and_index(source, index);
+                        if unchanged_before.is_none() {
+                            this.result_selection = ResultSelection::default();
+                        }
+                        this.doc.replace_source_and_index(
+                            source,
+                            index,
+                            unchanged_before.is_some(),
+                        );
                         this.from_cache = false;
                         let filter_results_ready = filters_unchanged && results.is_some();
                         let search_results_ready = search_unchanged
@@ -734,6 +772,9 @@ impl LogView {
     }
 
     pub fn set_show_only_filtered(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.doc.show_only_filtered() != on {
+            self.result_selection = ResultSelection::default();
+        }
         self.selecting = false;
         self.text_selecting = false;
         self.doc.set_show_only_filtered(on);
@@ -1776,6 +1817,22 @@ impl LogView {
         }
     }
 
+    fn fold_action(&self, file_line: u64) -> Option<FoldMenuAction> {
+        if self.editing_line.is_some() {
+            return None;
+        }
+        if let Some(selection) = self.selection {
+            let range = selection.range();
+            let (start, last) = (*range.start(), *range.end());
+            if range.contains(&file_line) && self.doc.can_fold_range(start, last) {
+                return Some(FoldMenuAction::Fold(start, last));
+            }
+        }
+        self.doc
+            .fold_header_at(file_line)
+            .map(|collapsed| FoldMenuAction::Toggle(file_line, collapsed))
+    }
+
     fn on_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let lh = self.line_height;
         let (mut dx, mut dy) = match ev.delta {
@@ -1865,7 +1922,9 @@ impl LogView {
             return;
         }
         if ks.key == "escape" {
+            self.result_selection = ResultSelection::default();
             self.cancel_edit(_window, cx);
+            cx.notify();
             return;
         }
         let vp = self.doc.viewport_mut();
@@ -1941,10 +2000,16 @@ impl LogView {
         let filters = self.doc.matcher().filters();
         let line_spec = row.line_filter.and_then(|i| filters.get(i));
         let row_font_size = filter_font_size_for_row(row, filters);
-        let selected = self
-            .selection
-            .is_some_and(|selection| selection.range().contains(&row.file_line))
+        let result_selected = self.result_selection.contains(row.file_line)
+            && self.doc.is_display_result(row.file_line);
+        let selected = result_selected
+            || self
+                .selection
+                .is_some_and(|selection| selection.range().contains(&row.file_line))
             || self.doc.pinned_file_line() == Some(row.file_line);
+        let fold_header = self.doc.fold_header_at(row.file_line);
+        let (context_top, context_bottom) =
+            self.doc.expanded_context_edges(view_row, row.file_line);
         let marked = self.marked_lines.contains(&row.file_line);
         let file_line = row.file_line;
         let language = self.language;
@@ -2155,6 +2220,7 @@ impl LogView {
 
         div()
             .id(("log-row", view_row as usize))
+            .relative()
             .flex()
             .flex_row()
             .h(px(self.line_height))
@@ -2162,12 +2228,34 @@ impl LogView {
             .min_w_0()
             .overflow_hidden()
             .when_some(line_spec.and_then(|f| f.back), |el, c| el.bg(theme::c(c)))
-            // Reuse the existing row-selection token for the caret's pinned
-            // line. Selection wins over filter backgrounds so it stays visible.
+            // Show selected rows across the gutter and body, even when a
+            // filter supplies a background. Keep the log text styling intact.
             .when(selected, |el| el.bg(palette.selection))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if (event.modifiers.control
+                        || crate::platform::primary_modifier(&event.modifiers))
+                        && this.editing_line.is_none()
+                        && this.doc.is_display_result(file_line)
+                    {
+                        if this
+                            .result_selection
+                            .first
+                            .is_some_and(|line| !this.doc.is_display_result(line))
+                        {
+                            this.result_selection = ResultSelection::default();
+                        }
+                        this.clear_text_selection(cx);
+                        this.doc.clear_pin();
+                        this.active_input_line = None;
+                        this.selection = None;
+                        this.result_selection.pick(file_line);
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                        return;
+                    }
+                    this.result_selection = ResultSelection::default();
                     let in_content = f32::from(event.position.x)
                         >= f32::from(this.last_area.origin.x) + gutter_w;
                     if in_content {
@@ -2198,8 +2286,16 @@ impl LogView {
                     .gap_1()
                     .items_center()
                     .justify_end()
-                    .bg(palette.gutter)
-                    .text_color(palette.muted)
+                    .bg(if selected {
+                        palette.selection
+                    } else {
+                        palette.gutter
+                    })
+                    .text_color(if result_selected {
+                        palette.context_boundary
+                    } else {
+                        palette.muted
+                    })
                     .child(
                         div()
                             .id(("log-mark", file_line as usize))
@@ -2242,6 +2338,47 @@ impl LogView {
                                 }),
                             ),
                     )
+                    .when_some(fold_header, |gutter, collapsed| {
+                        gutter.child(
+                            div()
+                                .id(("log-fold-header", file_line as usize))
+                                .flex_none()
+                                .w(px(12.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(palette.tab_active_indicator)
+                                .child(
+                                    Icon::new(if collapsed {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronUp
+                                    })
+                                    .xsmall(),
+                                )
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(text(
+                                        if collapsed {
+                                            Key::UnfoldLogRows
+                                        } else {
+                                            Key::RefoldLogRows
+                                        },
+                                        language,
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.doc.toggle_fold_at(file_line) {
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                        )
+                    })
                     // 行号槽显示的永远是**文件行号**，筛选视图下也不变
                     .child(
                         div()
@@ -2251,13 +2388,35 @@ impl LogView {
                     ),
             )
             .child(line_content)
+            .when(context_top, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(palette.context_boundary),
+                )
+            })
+            .when(context_bottom, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(palette.context_boundary),
+                )
+            })
             .into_any_element()
     }
 
     /// 行号槽宽度按总行数的位数算，别让它随滚动跳来跳去。
     fn gutter_width(&self) -> f32 {
         let digits = (self.doc.total_file_lines().max(1) as f64).log10().floor() as usize + 1;
-        (digits.max(4) as f32) * (self.font_size * 0.62) + 22.0
+        (digits.max(4) as f32) * (self.font_size * 0.62) + 38.0
     }
 }
 
@@ -2679,22 +2838,101 @@ impl Render for LogView {
             .when(show_horizontal, |el| el.child(h_scrollbar))
             .context_menu(move |mut menu, window, cx| {
                 let position = window.mouse_position();
-                let Ok((selection, file_line)) = context_handle.update(cx, |this, cx| {
-                    let selection = if this.editing_line.is_some() {
-                        None
-                    } else {
-                        this.selected_text(cx)
-                    };
+                let Ok((
+                    selection,
+                    file_line,
+                    fold_action,
+                    result_pair,
+                    cancel_fold,
+                    collapse_context,
+                )) = context_handle.update(cx, |this, cx| {
                     let file_line = this
                         .last_area
                         .contains(&position)
                         .then(|| this.row_at_y(f32::from(position.y)))
                         .flatten()
                         .and_then(|row| this.doc.row_to_file_line(row));
-                    (selection, file_line)
-                }) else {
+                    let in_gutter = position.x < this.last_area.origin.x + px(gutter_w);
+                    let fold_action = if in_gutter {
+                        file_line.and_then(|line| this.fold_action(line))
+                    } else {
+                        None
+                    };
+                    let selection = if this.editing_line.is_none() && !in_gutter {
+                        this.selected_text(cx)
+                    } else {
+                        None
+                    };
+                    let result_pair = file_line
+                        .and(this.result_selection.pair())
+                        .filter(|&(a, b)| this.doc.can_expand_result_context(a, b));
+                    let cancel_fold = file_line.is_some_and(|line| this.doc.has_fold_at(line));
+                    let collapse_context =
+                        file_line.is_some_and(|line| this.doc.has_result_context_at(line));
+                    (
+                        selection,
+                        file_line,
+                        fold_action,
+                        result_pair,
+                        cancel_fold,
+                        collapse_context,
+                    )
+                })
+                else {
                     return menu;
                 };
+
+                if let Some((a, b)) = result_pair {
+                    let handle = context_handle.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(text(Key::ExpandSelectedResultContext, language))
+                            .on_click(move |_, _, cx| {
+                                handle
+                                    .update(cx, |this, cx| {
+                                        if this.doc.expand_result_context(a, b) {
+                                            this.result_selection = ResultSelection::default();
+                                            cx.notify();
+                                        }
+                                    })
+                                    .ok();
+                            }),
+                    );
+                }
+
+                if let Some(action) = fold_action {
+                    let handle = context_handle.clone();
+                    let label = match action {
+                        FoldMenuAction::Fold(..) => Key::FoldLogRows,
+                        FoldMenuAction::Toggle(_, true) => Key::UnfoldLogRows,
+                        FoldMenuAction::Toggle(_, false) => Key::RefoldLogRows,
+                    };
+                    menu = menu.item(PopupMenuItem::new(text(label, language)).on_click(
+                        move |_, _, cx| {
+                            handle
+                                .update(cx, |this, cx| {
+                                    let changed = match action {
+                                        FoldMenuAction::Fold(start, last) => {
+                                            this.doc.fold_range(start, last)
+                                        }
+                                        FoldMenuAction::Toggle(line, _) => {
+                                            this.doc.toggle_fold_at(line)
+                                        }
+                                    };
+                                    if changed {
+                                        this.selection = None;
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                        },
+                    ));
+                    if matches!(action, FoldMenuAction::Fold(..))
+                        && !cancel_fold
+                        && result_pair.is_none()
+                    {
+                        return menu;
+                    }
+                }
 
                 if let Some(selection) = &selection {
                     let copy_handle = context_handle.clone();
@@ -2723,32 +2961,27 @@ impl Render for LogView {
                 let Some(file_line) = file_line else {
                     return menu;
                 };
-                let Some(view) = context_handle.upgrade() else {
-                    return menu;
-                };
-                let doc = &view.read(cx).doc;
-                let before = doc.result_gap_expanded(file_line, false);
-                let after = doc.result_gap_expanded(file_line, true);
-                if selection.is_some() && (before.is_some() || after.is_some()) {
+                if selection.is_some() && (cancel_fold || collapse_context) {
                     menu = menu.separator();
                 }
-                for (after, expanded) in [(false, before), (true, after)] {
-                    let Some(expanded) = expanded else { continue };
-                    let label = match (after, expanded) {
-                        (false, false) => Key::ShowLogsBeforeResult,
-                        (true, false) => Key::ShowLogsAfterResult,
-                        (false, true) => Key::HideLogsBeforeResult,
-                        (true, true) => Key::HideLogsAfterResult,
-                    };
+                for (label, available) in [
+                    (Key::CancelLogFold, cancel_fold),
+                    (Key::CollapseResultContext, collapse_context),
+                ] {
+                    if !available {
+                        continue;
+                    }
                     let handle = context_handle.clone();
                     menu = menu.item(PopupMenuItem::new(text(label, language)).on_click(
                         move |_, _, cx| {
                             handle
                                 .update(cx, |this, cx| {
-                                    if this
-                                        .doc
-                                        .set_result_gap_expanded(file_line, after, !expanded)
-                                    {
+                                    let changed = if matches!(label, Key::CancelLogFold) {
+                                        this.doc.cancel_fold_at(file_line)
+                                    } else {
+                                        this.doc.collapse_result_context_at(file_line)
+                                    };
+                                    if changed {
                                         cx.notify();
                                     }
                                 })
@@ -2762,6 +2995,12 @@ impl Render for LogView {
 }
 
 impl EventEmitter<AddFilterFromSelection> for LogView {}
+
+#[derive(Clone, Copy)]
+enum FoldMenuAction {
+    Fold(u64, u64),
+    Toggle(u64, bool),
+}
 
 impl Drop for LogView {
     fn drop(&mut self) {

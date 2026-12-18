@@ -5,8 +5,8 @@
 //!
 //! 「行」有两个坐标系，混了就会显示错行号：
 //! - **文件行号**（`file_line`）：文件里的真实行号，0-based。行号槽里显示的是这个 +1。
-//! - **视图行号**（`row`）：当前列表里的第几项。显示全部时等于文件行号；
-//!   仅显示筛选结果时对应命中数组、临时展开的区间和用户锁定的文件行。
+//! - **视图行号**（`row`）：当前列表里的第几项。先应用筛选、临时展开和锁定行，
+//!   再跳过用户手动折叠的行。
 
 use std::sync::Arc;
 
@@ -37,20 +37,37 @@ struct ViewAnchor {
     pixel_offset: f32,
 }
 
-/// A revealed interval between consecutive results, excluding both hits.
-/// Only one entry is needed, regardless of how many lines the gap contains.
-struct ExpandedGap {
+/// A revealed interval between two results, excluding its endpoints.
+/// Its interior may include results; those rows are represented only once.
+struct ExpandedContext {
     start: u64,
     end: u64,
-    /// Position in the filtered view before accounting for the single pin.
+    /// First interior row before accounting for the single pin.
     row: u64,
+    matches_before: usize,
+    matches_inside: usize,
     extra_before: u64,
 }
 
-impl ExpandedGap {
+impl ExpandedContext {
     fn len(&self) -> u64 {
         self.end - self.start
     }
+
+    fn extra(&self) -> u64 {
+        self.len() - self.matches_inside as u64
+    }
+}
+
+/// A half-open range of file lines. The first *visible* line stays as the
+/// header, including when a filter temporarily hides the original first line.
+struct FoldedRange {
+    start: u64,
+    end: u64,
+    collapsed: bool,
+    base_row: u64,
+    hidden: u64,
+    hidden_before: u64,
 }
 
 pub struct Document {
@@ -64,7 +81,8 @@ pub struct Document {
     display_matches: Option<Arc<Vec<u64>>>,
     /// UI 的「仅显示筛选结果」开关。
     show_only_filtered: bool,
-    expanded_gaps: Vec<ExpandedGap>,
+    expanded_contexts: Vec<ExpandedContext>,
+    folds: Vec<FoldedRange>,
     /// The clicked file line and its preferred position within the viewport.
     pinned_line: Option<ViewAnchor>,
     /// Virtual insertion into display_matches; never copy the result array.
@@ -88,7 +106,8 @@ impl Document {
             matches: None,
             display_matches: None,
             show_only_filtered: false,
-            expanded_gaps: Vec::new(),
+            expanded_contexts: Vec::new(),
+            folds: Vec::new(),
             pinned_line: None,
             pinned_match_row: None,
             last_restored_scroll: (0, 0.0),
@@ -113,7 +132,7 @@ impl Document {
             self.encoding = enc;
             self.matches = None;
             self.display_matches = None;
-            self.expanded_gaps.clear();
+            self.expanded_contexts.clear();
             self.restore_view_anchor(keep);
         }
     }
@@ -171,12 +190,16 @@ impl Document {
 
     /// 当前视图里有多少项。
     pub fn display_rows(&self) -> u64 {
+        self.base_rows() - self.folds.last().map_or(0, |f| f.hidden_before + f.hidden)
+    }
+
+    fn base_rows(&self) -> u64 {
         match self.active_matches() {
             Some(m) => {
                 let extra = self
-                    .expanded_gaps
+                    .expanded_contexts
                     .last()
-                    .map_or(0, |gap| gap.extra_before + gap.len());
+                    .map_or(0, |context| context.extra_before + context.extra());
                 m.len() as u64 + extra + u64::from(self.pinned_match_row.is_some())
             }
             None => self.index.total_lines,
@@ -204,18 +227,109 @@ impl Document {
     /// Replace a file snapshot and its matching index together. Readers at
     /// the end keep following new lines; readers inspecting older content
     /// retain their current position.
-    pub fn replace_source_and_index(&mut self, source: Arc<FileSource>, index: Arc<LineIndex>) {
+    pub fn replace_source_and_index(
+        &mut self,
+        source: Arc<FileSource>,
+        index: Arc<LineIndex>,
+        preserves_line_numbers: bool,
+    ) {
         let keep = self.view_anchor();
         let follow_tail = self.pinned_line.is_none() && self.viewport.is_at_bottom();
         self.source = source;
         self.index = index;
         self.matches = None;
         self.display_matches = None;
-        self.expanded_gaps.clear();
+        self.expanded_contexts.clear();
+        if !preserves_line_numbers {
+            self.folds.clear();
+        }
         self.restore_view_anchor(keep);
         if follow_tail {
             self.viewport.scroll_to_bottom();
         }
+    }
+
+    /// Fold a contiguous selection of displayed rows, keeping its first row.
+    /// A selection crossing an older fold incorporates it without losing its tail.
+    pub fn fold_range(&mut self, start: u64, last: u64) -> bool {
+        if !self.can_fold_range(start, last) {
+            return false;
+        }
+        let keep = self.top_file_line().map(|file_line| ViewAnchor {
+            file_line,
+            row_offset: 0,
+            pixel_offset: self.viewport.pixel_offset(),
+        });
+        let end = last + 1;
+        let first = self.folds.partition_point(|f| f.end <= start);
+        let past = self.folds.partition_point(|f| f.start < end);
+        let (start, end) = if first < past {
+            (
+                start.min(self.folds[first].start),
+                end.max(self.folds[past - 1].end),
+            )
+        } else {
+            (start, end)
+        };
+        self.folds.splice(
+            first..past,
+            [FoldedRange {
+                start,
+                end,
+                collapsed: true,
+                base_row: 0,
+                hidden: 0,
+                hidden_before: 0,
+            }],
+        );
+        self.restore_view_anchor(keep);
+        true
+    }
+
+    pub fn can_fold_range(&self, start: u64, last: u64) -> bool {
+        start < last
+            && self.file_line_to_row(start) < self.file_line_to_row(last)
+            && self.row_to_file_line(self.file_line_to_row(start)) == Some(start)
+            && self.row_to_file_line(self.file_line_to_row(last)) == Some(last)
+    }
+
+    fn fold_for_line(&self, file_line: u64) -> Option<usize> {
+        let i = self
+            .folds
+            .partition_point(|f| f.start <= file_line)
+            .checked_sub(1)?;
+        (file_line < self.folds[i].end).then_some(i)
+    }
+
+    /// The header is kept in both states as long as the view includes this range.
+    pub fn fold_header_at(&self, file_line: u64) -> Option<bool> {
+        let f = &self.folds[self.fold_for_line(file_line)?];
+        (self.base_row_to_file_line(f.base_row) == Some(file_line)).then_some(f.collapsed)
+    }
+
+    pub fn has_fold_at(&self, file_line: u64) -> bool {
+        self.fold_for_line(file_line).is_some()
+    }
+
+    pub fn toggle_fold_at(&mut self, file_line: u64) -> bool {
+        let Some(collapsed) = self.fold_header_at(file_line) else {
+            return false;
+        };
+        let i = self.fold_for_line(file_line).expect("valid fold header");
+        let keep = self.anchor_at(file_line);
+        self.folds[i].collapsed = !collapsed;
+        self.restore_view_anchor(Some(keep));
+        true
+    }
+
+    pub fn cancel_fold_at(&mut self, file_line: u64) -> bool {
+        let Some(i) = self.fold_for_line(file_line) else {
+            return false;
+        };
+        let keep = self.view_anchor();
+        self.folds.remove(i);
+        self.restore_view_anchor(keep);
+        true
     }
 
     /// 过滤器变了：命中集立即作废，等新的扫描结果。
@@ -224,7 +338,7 @@ impl Document {
         self.matcher = matcher;
         self.matches = None;
         self.display_matches = None;
-        self.expanded_gaps.clear();
+        self.expanded_contexts.clear();
         self.restore_view_anchor(keep);
     }
 
@@ -232,7 +346,7 @@ impl Document {
         let keep = self.view_anchor();
         self.matches = matches.clone();
         self.display_matches = matches;
-        self.rebuild_expanded_gaps();
+        self.rebuild_expanded_contexts();
         self.restore_view_anchor(keep);
     }
 
@@ -241,7 +355,7 @@ impl Document {
     pub fn set_display_matches(&mut self, matches: Option<Arc<Vec<u64>>>) {
         let keep = self.view_anchor();
         self.display_matches = matches;
-        self.rebuild_expanded_gaps();
+        self.rebuild_expanded_contexts();
         self.restore_view_anchor(keep);
     }
 
@@ -254,88 +368,145 @@ impl Document {
         let keep = self.view_anchor();
         self.show_only_filtered = on;
         if !on {
-            self.expanded_gaps.clear();
+            self.expanded_contexts.clear();
         }
         self.restore_view_anchor(keep);
     }
 
-    /// Return whether the gap before/after this real result is expanded.
-    /// Adjacent hits, file edges and virtual rows have no such gap.
-    pub fn result_gap_expanded(&self, file_line: u64, after: bool) -> Option<bool> {
-        let (start, _) = self.result_gap(file_line, after)?;
-        Some(
-            self.expanded_gaps
-                .binary_search_by_key(&start, |gap| gap.start)
-                .is_ok(),
+    /// Whether this file line belongs to the current filtered result, not a
+    /// virtual row carried by the caret or revealed by an interval.
+    pub fn is_display_result(&self, file_line: u64) -> bool {
+        self.active_matches()
+            .is_some_and(|m| m.binary_search(&file_line).is_ok())
+    }
+
+    pub fn can_expand_result_context(&self, a: u64, b: u64) -> bool {
+        let (left, right) = (a.min(b), a.max(b));
+        if right - left < 2 || !self.is_display_result(left) || !self.is_display_result(right) {
+            return false;
+        }
+        let start = left + 1;
+        let i = self.expanded_contexts.partition_point(|c| c.end < start);
+        !self
+            .expanded_contexts
+            .get(i)
+            .is_some_and(|c| c.start <= start && c.end >= right)
+    }
+
+    /// Reveal the full interval in file order without duplicating interior hits.
+    /// Overlapping intervals coalesce; all counts and highlighting are unchanged.
+    pub fn expand_result_context(&mut self, a: u64, b: u64) -> bool {
+        if !self.can_expand_result_context(a, b) {
+            return false;
+        }
+        let keep = self.view_anchor();
+        let (start, end) = (a.min(b) + 1, a.max(b));
+        let first = self.expanded_contexts.partition_point(|c| c.end < start);
+        let past = self.expanded_contexts.partition_point(|c| c.start <= end);
+        let (start, end) = if first < past {
+            (
+                start.min(self.expanded_contexts[first].start),
+                end.max(self.expanded_contexts[past - 1].end),
+            )
+        } else {
+            (start, end)
+        };
+        self.expanded_contexts.splice(
+            first..past,
+            [ExpandedContext {
+                start,
+                end,
+                row: 0,
+                matches_before: 0,
+                matches_inside: 0,
+                extra_before: 0,
+            }],
+        );
+        self.rebuild_expanded_contexts();
+        self.restore_view_anchor(keep);
+        true
+    }
+
+    // Also accept either endpoint for the context-menu command. A result
+    // shared by two intervals belongs to the preceding interval here.
+    fn context_at(&self, file_line: u64) -> Option<usize> {
+        self.active_matches()?;
+        let i = self
+            .expanded_contexts
+            .partition_point(|c| c.end < file_line);
+        let c = self.expanded_contexts.get(i)?;
+        (file_line >= c.start - 1).then_some(i)
+    }
+
+    pub fn has_result_context_at(&self, file_line: u64) -> bool {
+        self.context_at(file_line).is_some()
+    }
+
+    pub fn collapse_result_context_at(&mut self, file_line: u64) -> bool {
+        let Some(i) = self.context_at(file_line) else {
+            return false;
+        };
+        let keep = self.view_anchor();
+        self.expanded_contexts.remove(i);
+        self.rebuild_expanded_contexts();
+        self.restore_view_anchor(keep);
+        true
+    }
+
+    /// Top/bottom edges on the first/last displayed interior rows, even if
+    /// manual folding hides one of the original edges.
+    pub fn expanded_context_edges(&self, row: u64, file_line: u64) -> (bool, bool) {
+        let Some(i) = self.context_at(file_line) else {
+            return (false, false);
+        };
+        let c = &self.expanded_contexts[i];
+        if file_line < c.start || file_line >= c.end {
+            return (false, false);
+        }
+        let before = row
+            .checked_sub(1)
+            .and_then(|row| self.row_to_file_line(row));
+        let after = self.row_to_file_line(row + 1);
+        (
+            before.is_none_or(|line| line < c.start),
+            after.is_none_or(|line| line >= c.end),
         )
     }
 
-    /// Change presentation only; counts, exports and the result arrays stay untouched.
-    pub fn set_result_gap_expanded(&mut self, file_line: u64, after: bool, expanded: bool) -> bool {
-        let Some((start, end)) = self.result_gap(file_line, after) else {
-            return false;
+    fn rebuild_expanded_contexts(&mut self) {
+        let Some(matches) = &self.display_matches else {
+            self.expanded_contexts.clear();
+            return;
         };
-        let keep = ViewAnchor {
+        let mut extra = 0;
+        self.expanded_contexts.retain_mut(|c| {
+            let Ok(left) = matches.binary_search(&(c.start - 1)) else {
+                return false;
+            };
+            let Ok(right) = matches.binary_search(&c.end) else {
+                return false;
+            };
+            if c.end >= self.index.total_lines {
+                return false;
+            }
+            c.matches_before = left + 1;
+            c.matches_inside = right - c.matches_before;
+            c.row = c.matches_before as u64 + extra;
+            c.extra_before = extra;
+            extra += c.extra();
+            true
+        });
+    }
+
+    fn anchor_at(&self, file_line: u64) -> ViewAnchor {
+        ViewAnchor {
             file_line,
             row_offset: self
                 .file_line_to_row(file_line)
                 .saturating_sub(self.viewport.anchor_line()),
             pixel_offset: self.viewport.pixel_offset(),
-        };
-        match self
-            .expanded_gaps
-            .binary_search_by_key(&start, |gap| gap.start)
-        {
-            Err(index) if expanded => self.expanded_gaps.insert(
-                index,
-                ExpandedGap {
-                    start,
-                    end,
-                    row: 0,
-                    extra_before: 0,
-                },
-            ),
-            Ok(index) if !expanded => {
-                self.expanded_gaps.remove(index);
-            }
-            _ => return false,
         }
-        self.rebuild_expanded_gaps();
-        self.restore_view_anchor(Some(keep));
-        true
     }
-
-    fn result_gap(&self, file_line: u64, after: bool) -> Option<(u64, u64)> {
-        let matches = self.active_matches()?;
-        let row = matches.binary_search(&file_line).ok()?;
-        let (left, right) = if after {
-            (file_line, *matches.get(row + 1)?)
-        } else {
-            (*matches.get(row.checked_sub(1)?)?, file_line)
-        };
-        (left + 1 < right).then_some((left + 1, right))
-    }
-
-    fn rebuild_expanded_gaps(&mut self) {
-        let Some(matches) = &self.display_matches else {
-            self.expanded_gaps.clear();
-            return;
-        };
-        let mut extra = 0;
-        self.expanded_gaps.retain_mut(|gap| {
-            let Ok(left) = matches.binary_search(&(gap.start - 1)) else {
-                return false;
-            };
-            if matches.get(left + 1) != Some(&gap.end) || gap.end >= self.index.total_lines {
-                return false;
-            }
-            gap.row = (left + 1) as u64 + extra;
-            gap.extra_before = extra;
-            extra += gap.len();
-            true
-        });
-    }
-
     /// On the owning thread, retain one valid file line across display changes,
     /// even when it no longer matches. Invalid lines leave the pin unchanged.
     /// Uses O(1) space and O(log matches) time; filter/search results are untouched.
@@ -354,6 +525,14 @@ impl Document {
         self.restore_view_anchor(Some(keep));
     }
 
+    pub fn clear_pin(&mut self) {
+        if self.pinned_line.is_some() {
+            let keep = self.top_file_line().map(|line| self.anchor_at(line));
+            self.pinned_line = None;
+            self.restore_view_anchor(keep);
+        }
+    }
+
     pub fn set_max_render_bytes(&mut self, n: usize) {
         self.max_render_bytes = n.max(16);
     }
@@ -369,15 +548,37 @@ impl Document {
             let matches = self.active_matches()?;
             let row = matches.binary_search(&pin.file_line).err()? as u64;
             let preceding = self
-                .expanded_gaps
-                .partition_point(|gap| gap.start <= pin.file_line);
-            if let Some(gap) = preceding.checked_sub(1).map(|i| &self.expanded_gaps[i]) {
-                if pin.file_line < gap.end {
+                .expanded_contexts
+                .partition_point(|c| c.start <= pin.file_line);
+            if let Some(c) = preceding.checked_sub(1).map(|i| &self.expanded_contexts[i]) {
+                if pin.file_line < c.end {
                     return None;
                 }
             }
-            Some(row + self.expanded_rows_before(pin.file_line))
+            Some(row + self.expanded_rows_before(pin.file_line, row as usize))
         });
+        // Precompute the two coordinates and hidden prefix for each range.
+        // Do not scan the file or copy the result array when folding.
+        let total = self.total_file_lines();
+        self.folds.retain_mut(|f| {
+            f.end = f.end.min(total);
+            f.end > f.start + 1
+        });
+        let mut hidden_before = 0;
+        for i in 0..self.folds.len() {
+            let base_row = self.base_file_line_to_row(self.folds[i].start);
+            let end = self.folds[i].end;
+            let hidden = if self.folds[i].collapsed {
+                self.base_file_line_to_row(end).saturating_sub(base_row + 1)
+            } else {
+                0
+            };
+            let f = &mut self.folds[i];
+            f.base_row = base_row;
+            f.hidden = hidden;
+            f.hidden_before = hidden_before;
+            hidden_before += hidden;
+        }
         let n = self.display_rows();
         self.viewport.set_total_lines(n);
     }
@@ -385,7 +586,10 @@ impl Document {
     fn view_anchor(&self) -> Option<ViewAnchor> {
         if let Some(pin) = self.pinned_line {
             let row = self.file_line_to_row(pin.file_line);
-            if row >= self.viewport.anchor_line() && row <= self.viewport.last_visible_line() {
+            if row >= self.viewport.anchor_line()
+                && row <= self.viewport.last_visible_line()
+                && self.row_to_file_line(row) == Some(pin.file_line)
+            {
                 let scroll = (self.viewport.anchor_line(), self.viewport.pixel_offset());
                 return Some(if scroll == self.last_restored_scroll {
                     pin
@@ -426,18 +630,30 @@ impl Document {
 
     // ---- 坐标换算 ----
 
-    fn expanded_rows_before(&self, file_line: u64) -> u64 {
+    fn expanded_rows_before(&self, file_line: u64, matches_before: usize) -> u64 {
         let preceding = self
-            .expanded_gaps
-            .partition_point(|gap| gap.start < file_line);
+            .expanded_contexts
+            .partition_point(|c| c.start < file_line);
         preceding.checked_sub(1).map_or(0, |i| {
-            let gap = &self.expanded_gaps[i];
-            gap.extra_before + file_line.min(gap.end) - gap.start
+            let c = &self.expanded_contexts[i];
+            let interior_matches = (matches_before - c.matches_before).min(c.matches_inside);
+            c.extra_before + (file_line.min(c.end) - c.start) - interior_matches as u64
         })
     }
 
     /// 视图行号 → 文件行号。
     pub fn row_to_file_line(&self, row: u64) -> Option<u64> {
+        let preceding = self
+            .folds
+            .partition_point(|f| f.base_row - f.hidden_before < row);
+        let hidden = preceding.checked_sub(1).map_or(0, |i| {
+            let f = &self.folds[i];
+            f.hidden_before + f.hidden
+        });
+        self.base_row_to_file_line(row.checked_add(hidden)?)
+    }
+
+    fn base_row_to_file_line(&self, row: u64) -> Option<u64> {
         match self.active_matches() {
             Some(m) => {
                 let row = match self.pinned_match_row {
@@ -447,14 +663,14 @@ impl Document {
                     Some(pin_row) if row > pin_row => row - 1,
                     _ => row,
                 };
-                let preceding = self.expanded_gaps.partition_point(|gap| gap.row <= row);
+                let preceding = self.expanded_contexts.partition_point(|c| c.row <= row);
                 let row = if let Some(i) = preceding.checked_sub(1) {
-                    let gap = &self.expanded_gaps[i];
-                    let offset = row - gap.row;
-                    if offset < gap.len() {
-                        return Some(gap.start + offset);
+                    let c = &self.expanded_contexts[i];
+                    let offset = row - c.row;
+                    if offset < c.len() {
+                        return Some(c.start + offset);
                     }
-                    row - gap.extra_before - gap.len()
+                    row - c.extra_before - c.extra()
                 } else {
                     row
                 };
@@ -464,12 +680,23 @@ impl Document {
         }
     }
 
-    /// 文件行号 → 视图行号。筛选视图里目标行没被选中时，返回它之后最近的一行。
+    /// 文件行号 → 视图行号。隐藏行定位到折叠头；未命中行定位到之后最近的一行。
     pub fn file_line_to_row(&self, file_line: u64) -> u64 {
+        let base_row = self.base_file_line_to_row(file_line);
+        let preceding = self.folds.partition_point(|f| f.base_row < base_row);
+        let hidden = preceding.checked_sub(1).map_or(0, |i| {
+            let f = &self.folds[i];
+            f.hidden_before + (base_row - f.base_row).min(f.hidden)
+        });
+        base_row - hidden
+    }
+
+    fn base_file_line_to_row(&self, file_line: u64) -> u64 {
         match self.active_matches() {
             Some(m) => {
-                let row = m.partition_point(|&l| l < file_line) as u64;
-                row + self.expanded_rows_before(file_line)
+                let row = m.partition_point(|&l| l < file_line);
+                row as u64
+                    + self.expanded_rows_before(file_line, row)
                     + u64::from(
                         self.pinned_match_row.is_some()
                             && self
@@ -509,6 +736,14 @@ impl Document {
 
     /// 按**文件行号**跳转，两种视图下都好用。
     pub fn goto_file_line(&mut self, file_line: u64, how: ScrollTo) {
+        // Explicit navigation should reveal its target, not stop at the header.
+        if let Some(i) = self.fold_for_line(file_line) {
+            let f = &self.folds[i];
+            if f.hidden > 0 && self.base_file_line_to_row(file_line) > f.base_row {
+                self.folds[i].collapsed = false;
+                self.sync_viewport();
+            }
+        }
         let row = self.file_line_to_row(file_line);
         self.viewport.scroll_to_line(row, how);
     }
@@ -534,9 +769,9 @@ impl Document {
         let mut spans = Vec::new();
         let mut search_spans = Vec::new();
 
-        match self.active_matches() {
+        match (self.active_matches(), self.folds.is_empty()) {
             // Locate each visible run once, including contiguous context rows.
-            Some(_) => {
+            (Some(_), _) | (_, false) => {
                 let mut lines = (first..first + count as u64)
                     .map_while(|row| self.row_to_file_line(row))
                     .peekable();
@@ -561,7 +796,7 @@ impl Document {
                 }
             }
             // 全部视图：一次锚点定位后顺序扫，最省
-            None => {
+            (None, true) => {
                 self.index
                     .line_spans(self.source.data(), first, count, &mut line_buf);
                 for (i, &(s, e)) in line_buf.iter().enumerate() {
@@ -712,6 +947,116 @@ mod tests {
     }
 
     #[test]
+    fn folding_preserves_file_numbers_and_expands_at_the_same_position() {
+        let mut d = sample();
+        d.goto_file_line(40, ScrollTo::Top);
+        d.pin_file_line(44); // The anchor of an upward drag may become hidden.
+        assert!(!d.fold_range(42, 42));
+        assert!(!d.fold_range(42, 1000));
+        assert!(d.fold_range(42, 44));
+        assert_eq!(d.display_rows(), 998);
+        assert_eq!(d.total_file_lines(), 1000);
+        assert_eq!(d.fold_header_at(42), Some(true));
+        assert_eq!(d.fold_header_at(43), None);
+        assert_eq!(d.file_line_to_row(44), 42);
+        let visible = |d: &Document| d.rows().iter().map(|r| r.file_line).collect::<Vec<_>>();
+        assert_eq!(visible(&d), vec![40, 41, 42, 45, 46]);
+        assert!(d.toggle_fold_at(42));
+        assert_eq!(d.fold_header_at(42), Some(false));
+        assert_eq!(visible(&d), vec![40, 41, 42, 43, 44]);
+        assert!(d.toggle_fold_at(42));
+        assert_eq!(visible(&d), vec![40, 41, 42, 45, 46]);
+        assert!(d.toggle_fold_at(42));
+        assert!(d.cancel_fold_at(43));
+        assert_eq!(d.fold_header_at(42), None);
+        assert!(!d.toggle_fold_at(42));
+    }
+
+    #[test]
+    fn multiple_folds_keep_prefix_offsets_and_merge_overlapping_selections() {
+        let mut d = sample();
+        assert!(d.fold_range(1, 3));
+        assert!(d.fold_range(6, 8));
+        assert_eq!(d.file_line_to_row(9), 5);
+        assert_eq!(d.row_to_file_line(5), Some(9));
+        assert!(!d.can_fold_range(2, 5)); // Stale hidden endpoint.
+        assert!(d.fold_range(1, 6)); // Include the older second fold's hidden tail.
+        assert_eq!(d.fold_header_at(1), Some(true));
+        assert_eq!(d.row_to_file_line(2), Some(9));
+        assert_eq!(d.row_to_file_line(d.display_rows()), None);
+        d.goto_file_line(7, ScrollTo::Top);
+        assert_eq!(d.top_file_line(), Some(7));
+        assert_eq!(d.display_rows(), 1000);
+        assert_eq!(d.fold_header_at(1), Some(false));
+    }
+
+    #[test]
+    fn folds_compose_with_filtered_context_without_changing_results() {
+        let mut d = sample();
+        let matches = Arc::new(vec![2, 5, 9, 20]);
+        d.set_matches(Some(matches.clone()));
+        d.set_show_only_filtered(true);
+        assert!(d.expand_result_context(5, 9));
+        assert!(d.fold_range(2, 7));
+        assert_eq!(d.fold_header_at(2), Some(true));
+        assert_eq!(d.row_to_file_line(1), Some(8));
+        assert_eq!(d.row_to_file_line(2), Some(9));
+        assert!(Arc::ptr_eq(&d.matched_lines().unwrap(), &matches));
+        assert_eq!(d.match_count(), Some(4));
+
+        d.set_display_matches(Some(Arc::new(vec![4, 6, 9])));
+        assert_eq!(d.fold_header_at(2), None);
+        assert_eq!(d.fold_header_at(4), Some(true));
+        assert_eq!(d.row_to_file_line(1), Some(9));
+        d.set_display_matches(Some(Arc::new(vec![])));
+        assert_eq!(d.display_rows(), 0);
+        d.set_show_only_filtered(false);
+        assert_eq!(d.fold_header_at(2), Some(true));
+        assert_eq!(d.row_to_file_line(3), Some(8));
+    }
+
+    #[test]
+    fn expanded_context_marks_only_visible_interval_edges() {
+        let mut d = sample();
+        d.set_matches(Some(Arc::new(vec![2, 6, 8])));
+        d.set_show_only_filtered(true);
+        let edges = |d: &Document, line| d.expanded_context_edges(d.file_line_to_row(line), line);
+        assert_eq!(edges(&d, 2), (false, false));
+        assert!(d.expand_result_context(2, 6));
+        assert!(d.expand_result_context(8, 6));
+        assert_eq!(edges(&d, 3), (true, false));
+        assert_eq!(edges(&d, 4), (false, false));
+        assert_eq!(edges(&d, 5), (false, true));
+        assert_eq!(edges(&d, 6), (false, false));
+        assert_eq!(edges(&d, 7), (true, true));
+        assert!(d.fold_range(2, 4));
+        assert_eq!(edges(&d, 5), (true, true));
+        assert!(d.collapse_result_context_at(6));
+        assert_eq!(edges(&d, 6), (false, false));
+        assert_eq!(edges(&d, 7), (true, true));
+        d.set_show_only_filtered(false);
+        assert_eq!(edges(&d, 5), (false, false));
+        assert_eq!(edges(&d, 7), (false, false));
+    }
+
+    #[test]
+    fn folds_survive_append_but_do_not_carry_to_rewritten_files() {
+        let mut d = doc_from("a\nb\nc\nd\n", 10.0, 20.0);
+        assert!(d.fold_range(1, 3));
+        let grown = Arc::new(FileSource::from_bytes_for_test(
+            b"a\nb\nc\nd\ne\n".to_vec(),
+            Encoding::Utf8,
+        ));
+        let index = Arc::new(LineIndex::build_full(grown.data(), &Progress::default()).unwrap());
+        d.replace_source_and_index(grown.clone(), index.clone(), true);
+        assert_eq!(d.fold_header_at(1), Some(true));
+        assert_eq!(d.row_to_file_line(2), Some(4));
+        d.replace_source_and_index(grown, index, false);
+        assert_eq!(d.display_rows(), 5);
+        assert_eq!(d.fold_header_at(1), None);
+    }
+
+    #[test]
     fn filtered_view_shows_only_matches_but_keeps_file_line_numbers() {
         let mut d = sample();
         set_filter(
@@ -857,15 +1202,13 @@ mod tests {
         d.set_matches(Some(matches.clone()));
         d.set_show_only_filtered(true);
         d.pin_file_line(14);
-        assert_eq!(d.result_gap_expanded(10, false), None);
-        assert_eq!(d.result_gap_expanded(42, true), None);
-        assert_eq!(d.result_gap_expanded(27, true), None);
-        assert_eq!(d.result_gap_expanded(14, true), None);
-        assert_eq!(d.result_gap_expanded(10, true), Some(false));
-        assert!(d.set_result_gap_expanded(35, false, true));
-        assert!(d.set_result_gap_expanded(10, true, true));
-        assert_eq!(d.result_gap_expanded(20, false), Some(true));
-        assert!(!d.set_result_gap_expanded(20, false, true));
+        assert!(!d.expand_result_context(27, 28));
+        assert!(!d.expand_result_context(10, 14));
+        assert!(!d.expand_result_context(10, 10));
+        assert!(d.expand_result_context(35, 27));
+        assert!(d.expand_result_context(10, 20));
+        assert!(d.has_result_context_at(20));
+        assert!(!d.expand_result_context(20, 10));
 
         for pin in [14, 33, 23, 5, 49] {
             d.pin_file_line(pin);
@@ -889,41 +1232,89 @@ mod tests {
         }
         assert!(Arc::ptr_eq(&d.matched_lines().unwrap(), &matches));
         assert_eq!(d.match_count(), Some(6));
-        assert!(d.set_result_gap_expanded(20, false, false));
-        assert_eq!(d.result_gap_expanded(10, true), Some(false));
-        assert_eq!(d.result_gap_expanded(35, false), Some(true));
+        assert!(d.collapse_result_context_at(20));
+        assert!(!d.has_result_context_at(10));
+        assert!(d.has_result_context_at(35));
     }
 
     #[test]
-    fn expanding_keeps_the_clicked_result_at_its_screen_offset() {
+    fn expanding_keeps_the_pinned_result_at_its_screen_offset() {
         let mut d = sample();
         d.set_matches(Some(Arc::new(vec![10, 30, 40, 50, 60, 70, 80])));
         d.set_show_only_filtered(true);
         d.viewport_mut().scroll_by_pixels(3.0);
-        assert!(d.set_result_gap_expanded(30, false, true));
+        d.pin_file_line(30);
+        assert!(d.expand_result_context(10, 30));
         assert_eq!(d.viewport().pixel_offset(), 3.0);
         assert_eq!(d.file_line_to_row(30) - d.viewport().anchor_line(), 1);
         let visible: Vec<_> = d.rows().into_iter().map(|r| r.file_line).collect();
         assert_eq!(visible, [29, 30, 40, 50, 60, 70]);
-        assert!(d.set_result_gap_expanded(30, false, false));
+        assert!(d.collapse_result_context_at(30));
         assert_eq!(d.file_line_to_row(30) - d.viewport().anchor_line(), 1);
     }
 
     #[test]
-    fn gaps_are_invalidated_when_results_change_or_filter_view_is_disabled() {
+    fn context_survives_new_interior_hits_but_not_removed_endpoints() {
         let mut d = sample();
         d.set_matches(Some(Arc::new(vec![10, 20, 30])));
         d.set_show_only_filtered(true);
-        d.set_result_gap_expanded(20, false, true);
-        d.set_result_gap_expanded(20, true, true);
+        d.expand_result_context(10, 20);
+        d.expand_result_context(20, 30);
         d.set_display_matches(Some(Arc::new(vec![10, 15, 20, 30])));
-        assert_eq!(d.result_gap_expanded(20, false), Some(false));
-        assert_eq!(d.result_gap_expanded(20, true), Some(true));
+        assert_eq!(d.display_rows(), 21);
+        d.set_display_matches(Some(Arc::new(vec![11, 15, 20, 30])));
+        assert!(!d.has_result_context_at(15));
+        assert!(d.has_result_context_at(25));
         assert_eq!(d.display_rows(), 13);
         d.set_show_only_filtered(false);
-        assert_eq!(d.result_gap_expanded(20, true), None);
+        assert!(!d.has_result_context_at(25));
         d.set_show_only_filtered(true);
         assert_eq!(d.display_rows(), 4);
+    }
+
+    #[test]
+    fn overlapping_context_preserves_intermediate_filter_highlighting() {
+        let mut d = doc_from(
+            "outer\nnoise\ninner\nnoise\nouter\nnoise\nouter\n",
+            10.0,
+            90.0,
+        );
+        d.set_matcher(Arc::new(
+            MatcherSet::new(
+                vec![
+                    FilterSpec {
+                        text: "outer".into(),
+                        ..FilterSpec::default()
+                    },
+                    FilterSpec {
+                        text: "inner".into(),
+                        back: Some(0xff4400),
+                        ..FilterSpec::default()
+                    },
+                ],
+                Encoding::Utf8,
+            )
+            .unwrap(),
+        ));
+        run_scan(&mut d);
+        d.set_show_only_filtered(true);
+        assert_eq!(d.rows()[1].line_filter, Some(1));
+        assert!(d.expand_result_context(4, 0));
+        assert!(d.expand_result_context(2, 6));
+        assert_eq!(d.match_count(), Some(4));
+        let rows = d.rows();
+        assert_eq!(
+            rows.iter().map(|r| r.file_line).collect::<Vec<_>>(),
+            (0..7).collect::<Vec<_>>()
+        );
+        assert_eq!(rows[2].line_filter, Some(1));
+        assert_eq!(d.expanded_context_edges(1, 1), (true, false));
+        assert_eq!(d.expanded_context_edges(5, 5), (false, true));
+        assert!(d.collapse_result_context_at(4));
+        assert_eq!(
+            d.rows().iter().map(|r| r.file_line).collect::<Vec<_>>(),
+            [0, 2, 4, 6]
+        );
     }
 
     #[test]
@@ -955,7 +1346,7 @@ mod tests {
             Encoding::Utf8,
         ));
         let index = Arc::new(LineIndex::build_full(grown.data(), &Progress::default()).unwrap());
-        d.replace_source_and_index(grown, index);
+        d.replace_source_and_index(grown, index, true);
         d.set_matches(Some(Arc::new(vec![1, 5, 7])));
         assert_eq!(d.rows()[0].file_line, 3);
         assert!(!d.viewport().is_at_bottom());
@@ -972,7 +1363,7 @@ mod tests {
 
         let source = Arc::new(FileSource::from_bytes_for_test(Vec::new(), Encoding::Utf8));
         let index = Arc::new(LineIndex::build_full(source.data(), &Progress::default()).unwrap());
-        d.replace_source_and_index(source, index);
+        d.replace_source_and_index(source, index, false);
         d.set_display_matches(Some(Arc::new(vec![])));
         assert_eq!(d.display_rows(), 0);
         assert!(d.rows().is_empty());
@@ -1167,12 +1558,12 @@ mod tests {
         ));
         let grown_index =
             Arc::new(LineIndex::build_full(grown.data(), &Progress::default()).unwrap());
-        following.replace_source_and_index(grown.clone(), grown_index.clone());
+        following.replace_source_and_index(grown.clone(), grown_index.clone(), true);
         assert!(following.viewport().is_at_bottom());
 
         let mut reading = doc_from("one\ntwo\nthree\n", 10.0, 10.0);
         reading.viewport_mut().scroll_to_top();
-        reading.replace_source_and_index(grown, grown_index);
+        reading.replace_source_and_index(grown, grown_index, true);
         assert_eq!(reading.viewport().anchor_line(), 0);
         assert!(!reading.viewport().is_at_bottom());
     }
