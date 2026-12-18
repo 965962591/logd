@@ -1795,11 +1795,7 @@ impl LogView {
         // the pointer leaves the view, the endpoint should remain on the first
         // or last visible row while auto-scroll advances the viewport.
         let local = (y - f32::from(area.origin.y)).clamp(0.0, f32::from(area.size.height).max(1.0));
-        let visible_offset = ((local + self.doc.viewport().pixel_offset()) / self.line_height)
-            .floor()
-            .max(0.) as u64;
-        let row = self.doc.viewport().anchor_line() + visible_offset;
-        (row < self.doc.display_rows()).then_some(row)
+        self.doc.viewport().row_at_offset(local)
     }
 
     fn extend_selection_to_y(&mut self, y: f32, cx: &mut Context<Self>) {
@@ -2008,6 +2004,11 @@ impl LogView {
                 .is_some_and(|selection| selection.range().contains(&row.file_line))
             || self.doc.pinned_file_line() == Some(row.file_line);
         let fold_header = self.doc.fold_header_at(row.file_line);
+        let fold_range = if fold_header == Some(true) {
+            self.doc.collapsed_fold_range_at(row.file_line)
+        } else {
+            None
+        };
         let (context_top, context_bottom) =
             self.doc.expanded_context_edges(view_row, row.file_line);
         let marked = self.marked_lines.contains(&row.file_line);
@@ -2223,11 +2224,14 @@ impl LogView {
             .relative()
             .flex()
             .flex_row()
-            .h(px(self.line_height))
+            .h(px(self.doc.viewport().row_height(view_row)))
             .w_full()
             .min_w_0()
             .overflow_hidden()
             .when_some(line_spec.and_then(|f| f.back), |el, c| el.bg(theme::c(c)))
+            .when(fold_range.is_some(), |el| {
+                el.bg(palette.fold_indicator.opacity(0.16))
+            })
             // Show selected rows across the gutter and body, even when a
             // filter supplies a background. Keep the log text styling intact.
             .when(selected, |el| el.bg(palette.selection))
@@ -2286,12 +2290,16 @@ impl LogView {
                     .gap_1()
                     .items_center()
                     .justify_end()
-                    .bg(if selected {
+                    .bg(if fold_range.is_some() {
+                        transparent_black()
+                    } else if selected {
                         palette.selection
                     } else {
                         palette.gutter
                     })
-                    .text_color(if result_selected {
+                    .text_color(if fold_range.is_some() {
+                        palette.fold_indicator
+                    } else if result_selected {
                         palette.context_boundary
                     } else {
                         palette.muted
@@ -2348,7 +2356,11 @@ impl LogView {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .text_color(palette.tab_active_indicator)
+                                .text_color(if fold_range.is_some() {
+                                    palette.fold_indicator
+                                } else {
+                                    palette.tab_active_indicator
+                                })
                                 .child(
                                     Icon::new(if collapsed {
                                         IconName::ChevronDown
@@ -2379,12 +2391,24 @@ impl LogView {
                                 ),
                         )
                     })
-                    // 行号槽显示的永远是**文件行号**，筛选视图下也不变
                     .child(
                         div()
                             .flex_none()
                             .text_right()
-                            .child(format!("{}", row.file_line + 1)),
+                            .when_some(fold_range, |labels, (start, end)| {
+                                labels
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .line_height(px(self.font_size + 1.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(format!("{}", start + 1))
+                                    .child(div().w(px(1.)).h(px(6.)).bg(palette.fold_indicator))
+                                    .child(format!("{}", end + 1))
+                            })
+                            .when(fold_range.is_none(), |labels| {
+                                labels.child(format!("{}", row.file_line + 1))
+                            }),
                     ),
             )
             .child(line_content)
@@ -2579,7 +2603,8 @@ impl Render for LogView {
                 .viewport_mut()
                 .set_line_height(configured_line_height);
         }
-        let rows = self
+        let initial_anchor = self.doc.viewport().anchor_line();
+        let mut rows = self
             .doc
             .rows_with_search_highlighter(Some(&self.search_highlighter));
         let editing_line = self.editing_line;
@@ -2642,6 +2667,11 @@ impl Render for LogView {
         let h_scroll = vp.h_scroll();
         let pixel_offset = vp.pixel_offset();
         let first_row = vp.anchor_line();
+        if first_row != initial_anchor || rows.len() != vp.visible_rows() {
+            rows = self
+                .doc
+                .rows_with_search_highlighter(Some(&self.search_highlighter));
+        }
         self.scrollbar_handle.fraction.set(point(
             if self.doc.viewport().max_h_scroll() > 0.0 {
                 self.doc.viewport().h_scroll() / self.doc.viewport().max_h_scroll()
@@ -2650,7 +2680,7 @@ impl Render for LogView {
             },
             self.doc.viewport().scroll_fraction(),
         ));
-        let content_height = (self.doc.display_rows() as f32 * self.line_height).max(full_height);
+        let content_height = (self.doc.viewport().content_height() as f32).max(full_height);
         self.scrollbar_handle.content.set(size(
             px(self.max_line_width.max(content_viewport_width)),
             px(content_height),

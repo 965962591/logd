@@ -56,6 +56,7 @@ pub struct Palette {
     pub tab_active_indicator: Hsla,
     pub search_foreground: Hsla,
     pub context_boundary: Hsla,
+    pub fold_indicator: Hsla,
 }
 
 pub fn register_builtin_themes(cx: &mut App) {
@@ -126,6 +127,7 @@ pub fn palette(cx: &App) -> Palette {
         tab_active_indicator: active.primary,
         search_foreground: active.yellow,
         context_boundary: active.blue,
+        fold_indicator: active.danger,
     }
 }
 

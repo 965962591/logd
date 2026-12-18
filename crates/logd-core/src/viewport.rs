@@ -3,7 +3,7 @@
 //! 为什么要单独抽出来：gpui 的 `Pixels` 是 `f32`。5 亿行 × 18px = 9e9 px，
 //! f32 尾数 24 位，超过约 1.67e7 px（≈93 万行）滚动偏移就开始丢精度、抖动、跳行。
 //! 所以**滚动位置不能用像素表示**，必须是 `(anchor_line: u64, pixel_offset: f32)`：
-//! 行号走 u64 全精度，`pixel_offset` 恒小于一个行高，f32 绰绰有余。
+//! 行号走 u64 全精度，`pixel_offset` 恒小于当前行高，f32 绰绰有余。
 //!
 //! 涉及总量的比例运算（滑块位置、拖拽反算）全程走 f64——f64 尾数 53 位，
 //! 5 亿行连零头都用不完。
@@ -25,12 +25,15 @@ pub enum ScrollTo {
 pub struct Viewport {
     /// 视口顶端所在的行号。
     anchor_line: u64,
-    /// 顶端那一行被裁掉的像素数，恒满足 `0 <= pixel_offset < line_height`。
+    /// 顶端那一行被裁掉的像素数，恒小于该行的实际高度。
     pixel_offset: f32,
     line_height: f32,
     /// 视口高度（像素）。
     height: f32,
     total_lines: u64,
+    /// Sparse fold headers: (logical row, height-slot index). Each takes two
+    /// normal row heights but still has just one file identity.
+    double_rows: Vec<(u64, u64)>,
     /// 横向滚动偏移（像素）。
     h_scroll: f32,
     max_h_scroll: f32,
@@ -44,6 +47,7 @@ impl Viewport {
             line_height: line_height.max(1.0),
             height: 0.0,
             total_lines: 0,
+            double_rows: Vec::new(),
             h_scroll: 0.0,
             max_h_scroll: 0.0,
         }
@@ -86,7 +90,7 @@ impl Viewport {
         let row_fraction = self.pixel_offset / old_height;
         self.line_height = h.max(1.0);
         self.pixel_offset = (row_fraction * self.line_height)
-            .min(self.line_height - 0.001)
+            .min(self.row_height(self.anchor_line) - 0.001)
             .max(0.0);
         self.clamp();
     }
@@ -97,10 +101,56 @@ impl Viewport {
         self.clamp();
     }
 
-    /// 后台索引推进时总行数会变大，需要重新夹一次。
-    pub fn set_total_lines(&mut self, n: u64) {
+    /// Update logical rows and their sorted, unique double-height exceptions.
+    pub(crate) fn set_rows(&mut self, n: u64, double_rows: impl IntoIterator<Item = u64>) {
         self.total_lines = n;
+        self.double_rows.clear();
+        self.double_rows.extend(
+            double_rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, row)| (row, row + i as u64)),
+        );
+        self.pixel_offset = self
+            .pixel_offset
+            .min(self.row_height(self.anchor_line) - 0.001);
         self.clamp();
+    }
+
+    pub fn set_total_lines(&mut self, n: u64) {
+        self.set_rows(n, []);
+    }
+
+    fn row_slot(&self, row: u64) -> u64 {
+        row + self.double_rows.partition_point(|&(r, _)| r < row) as u64
+    }
+
+    fn slot_to_row(&self, slot: u64) -> u64 {
+        let preceding = self.double_rows.partition_point(|&(_, start)| start < slot);
+        slot - preceding as u64
+    }
+
+    fn row_height_slots(&self, row: u64) -> u64 {
+        1 + u64::from(
+            self.double_rows
+                .binary_search_by_key(&row, |&(r, _)| r)
+                .is_ok(),
+        )
+    }
+
+    pub fn row_height(&self, row: u64) -> f32 {
+        self.line_height * self.row_height_slots(row) as f32
+    }
+
+    pub fn content_height(&self) -> f64 {
+        self.row_slot(self.total_lines) as f64 * self.line_height as f64
+    }
+
+    /// Logical row at a pixel distance below the top of the viewport.
+    pub fn row_at_offset(&self, offset: f32) -> Option<u64> {
+        let slots = ((self.pixel_offset + offset.max(0.0)) / self.line_height).floor() as u64;
+        let row = self.slot_to_row(self.row_slot(self.anchor_line).saturating_add(slots));
+        (row < self.total_lines).then_some(row)
     }
 
     /// 需要渲染的行数。加 1 是因为顶端那行可能被裁了一半，底部还得补一行。
@@ -108,8 +158,12 @@ impl Viewport {
         if self.line_height <= 0.0 {
             return 0;
         }
-        let rows = ((self.height + self.pixel_offset) / self.line_height).ceil() as usize;
-        rows.min(self.total_lines.saturating_sub(self.anchor_line) as usize)
+        let slots = ((self.height + self.pixel_offset) / self.line_height).ceil() as u64;
+        if slots == 0 || self.anchor_line >= self.total_lines {
+            return 0;
+        }
+        let last = self.slot_to_row(self.row_slot(self.anchor_line).saturating_add(slots - 1));
+        (last.min(self.total_lines - 1) - self.anchor_line + 1) as usize
     }
 
     /// 完整可见的行数（浮点），用于滑块长度和翻页。
@@ -121,14 +175,14 @@ impl Viewport {
         }
     }
 
-    /// 滚动位置的上限，单位「行」。到这个位置时最后一行正好贴视口底端。
+    /// 滚动位置的上限，单位为普通行高。到上限时末行贴底。
     fn max_scroll_lines(&self) -> f64 {
-        (self.total_lines as f64 - self.viewport_lines()).max(0.0)
+        (self.row_slot(self.total_lines) as f64 - self.viewport_lines()).max(0.0)
     }
 
-    /// 当前滚动位置，单位「行」（含小数）。
+    /// 当前滚动位置，单位为普通行高（含小数）。
     fn scroll_lines(&self) -> f64 {
-        self.anchor_line as f64 + (self.pixel_offset / self.line_height) as f64
+        self.row_slot(self.anchor_line) as f64 + (self.pixel_offset / self.line_height) as f64
     }
 
     /// 最后一个（哪怕只露一点的）可见行号。
@@ -148,26 +202,7 @@ impl Viewport {
 
     /// `dy > 0` 表示内容上移（视图往文件末尾走）。
     pub fn scroll_by_pixels(&mut self, dy: f32) {
-        if self.line_height <= 0.0 {
-            return;
-        }
-        let acc = self.pixel_offset + dy;
-        if acc >= 0.0 {
-            let whole = (acc / self.line_height).floor();
-            self.anchor_line = self.anchor_line.saturating_add(whole as u64);
-            self.pixel_offset = acc - whole * self.line_height;
-        } else {
-            let whole = (-acc / self.line_height).ceil();
-            let back = whole as u64;
-            if self.anchor_line >= back {
-                self.anchor_line -= back;
-                self.pixel_offset = acc + whole * self.line_height;
-            } else {
-                self.anchor_line = 0;
-                self.pixel_offset = 0.0;
-            }
-        }
-        self.clamp();
+        self.set_scroll_lines(self.scroll_lines() + dy as f64 / self.line_height as f64);
     }
 
     pub fn scroll_by_lines(&mut self, dl: i64) {
@@ -176,6 +211,9 @@ impl Viewport {
         } else {
             self.anchor_line = self.anchor_line.saturating_sub((-dl) as u64);
         }
+        self.pixel_offset = self
+            .pixel_offset
+            .min(self.row_height(self.anchor_line) - 0.001);
         self.clamp();
     }
 
@@ -203,19 +241,19 @@ impl Viewport {
             }
             ScrollTo::Center => {
                 let half = (self.viewport_lines() / 2.0) as u64;
-                self.anchor_line = line.saturating_sub(half);
-                self.pixel_offset = 0.0;
+                self.set_scroll_lines(self.row_slot(line).saturating_sub(half) as f64);
             }
             ScrollTo::Nearest => {
                 // 底部那行可能只露了一半，用 -1 留出完整可见的余量
-                let bottom = self.anchor_line + (self.viewport_lines().floor() as u64);
+                let head = self.row_slot(self.anchor_line);
+                let height = self.viewport_lines().floor() as u64;
+                let start = self.row_slot(line);
+                let end = start + self.row_height_slots(line);
                 if line < self.anchor_line {
                     self.anchor_line = line;
                     self.pixel_offset = 0.0;
-                } else if line >= bottom {
-                    let back = self.viewport_lines().floor() as u64;
-                    self.anchor_line = line.saturating_sub(back.saturating_sub(1));
-                    self.pixel_offset = 0.0;
+                } else if end > head + height {
+                    self.set_scroll_lines(end.saturating_sub(height).min(start) as f64);
                 }
             }
         }
@@ -225,8 +263,9 @@ impl Viewport {
     fn set_scroll_lines(&mut self, pos: f64) {
         let pos = pos.clamp(0.0, self.max_scroll_lines());
         let whole = pos.floor();
-        self.anchor_line = whole as u64;
-        self.pixel_offset = ((pos - whole) * self.line_height as f64) as f32;
+        self.anchor_line = self.slot_to_row(whole as u64);
+        self.pixel_offset =
+            ((pos - self.row_slot(self.anchor_line) as f64) * self.line_height as f64) as f32;
     }
 
     fn clamp(&mut self) {
@@ -266,7 +305,7 @@ impl Viewport {
     ///
     /// 内容装得下时返回整条轨道，调用方可据此隐藏滚动条。
     pub fn thumb(&self, track: f32, min_thumb: f32) -> (f32, f32) {
-        let total = self.total_lines as f64;
+        let total = self.row_slot(self.total_lines) as f64;
         let visible = self.viewport_lines();
         if track <= 0.0 || total <= 0.0 || visible >= total {
             return (0.0, track.max(0.0));
@@ -361,6 +400,41 @@ mod tests {
         v.set_height(800.0);
         v.set_total_lines(3);
         assert_eq!(v.visible_rows(), 3);
+    }
+
+    #[test]
+    fn double_height_rows_share_one_hit_target_and_scroll_through_both_halves() {
+        let mut v = Viewport::new(10.0);
+        v.set_height(25.0);
+        v.set_rows(5, [1, 2]);
+        assert_eq!(v.content_height(), 70.0);
+        assert_eq!(v.visible_rows(), 2);
+        assert_eq!(v.row_at_offset(9.0), Some(0));
+        assert_eq!(v.row_at_offset(10.0), Some(1));
+        assert_eq!(v.row_at_offset(29.0), Some(1));
+        assert_eq!(v.row_at_offset(30.0), Some(2));
+        v.scroll_by_pixels(24.0);
+        assert_eq!((v.anchor_line(), v.pixel_offset()), (1, 14.0));
+        assert_eq!(v.visible_rows(), 2);
+        assert_eq!(v.row_at_offset(6.0), Some(2));
+        v.scroll_to_bottom();
+        assert_eq!((v.anchor_line(), v.pixel_offset()), (2, 15.0));
+        assert_eq!(v.last_visible_line(), 4);
+        assert!(v.is_at_bottom());
+        assert_eq!(v.row_at_offset(25.0), None);
+    }
+
+    #[test]
+    fn double_height_rows_preserve_pixel_scroll_precision_in_large_logs() {
+        let mut v = huge();
+        v.set_rows(500_000_000, [2, 400_000_000, 400_000_001]);
+        v.scroll_to_line(400_000_000, ScrollTo::Top);
+        v.scroll_by_pixels(25.0);
+        assert_eq!((v.anchor_line(), v.pixel_offset()), (400_000_000, 25.0));
+        assert_eq!(v.row_at_offset(11.0), Some(400_000_001));
+        v.scroll_by_pixels(12.0);
+        assert!((v.pixel_offset() - 1.0).abs() < 0.001);
+        assert_eq!(v.anchor_line(), 400_000_001);
     }
 
     #[test]

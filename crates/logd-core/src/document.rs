@@ -307,6 +307,13 @@ impl Document {
         (self.base_row_to_file_line(f.base_row) == Some(file_line)).then_some(f.collapsed)
     }
 
+    /// Original inclusive file boundaries of a header hiding rows in this view.
+    pub fn collapsed_fold_range_at(&self, file_line: u64) -> Option<(u64, u64)> {
+        let f = &self.folds[self.fold_for_line(file_line)?];
+        (f.hidden > 0 && self.base_row_to_file_line(f.base_row) == Some(file_line))
+            .then_some((f.start, f.end - 1))
+    }
+
     pub fn has_fold_at(&self, file_line: u64) -> bool {
         self.fold_for_line(file_line).is_some()
     }
@@ -580,7 +587,13 @@ impl Document {
             hidden_before += hidden;
         }
         let n = self.display_rows();
-        self.viewport.set_total_lines(n);
+        self.viewport.set_rows(
+            n,
+            self.folds
+                .iter()
+                .filter(|f| f.hidden > 0)
+                .map(|f| f.base_row - f.hidden_before),
+        );
     }
 
     fn view_anchor(&self) -> Option<ViewAnchor> {
@@ -622,7 +635,9 @@ impl Document {
             self.viewport
                 .scroll_to_line(row.saturating_sub(keep.row_offset), ScrollTo::Top);
             if row >= keep.row_offset {
-                self.viewport.scroll_by_pixels(keep.pixel_offset);
+                let height = self.viewport.row_height(self.viewport.anchor_line());
+                self.viewport
+                    .scroll_by_pixels(keep.pixel_offset.min(height - 0.001));
             }
         }
         self.last_restored_scroll = (self.viewport.anchor_line(), self.viewport.pixel_offset());
@@ -957,15 +972,19 @@ mod tests {
         assert_eq!(d.display_rows(), 998);
         assert_eq!(d.total_file_lines(), 1000);
         assert_eq!(d.fold_header_at(42), Some(true));
+        assert_eq!(d.collapsed_fold_range_at(42), Some((42, 44)));
         assert_eq!(d.fold_header_at(43), None);
         assert_eq!(d.file_line_to_row(44), 42);
+        assert_eq!(d.viewport().row_at_offset(35.0), Some(42));
+        assert_eq!(d.viewport().row_at_offset(40.0), Some(43));
         let visible = |d: &Document| d.rows().iter().map(|r| r.file_line).collect::<Vec<_>>();
-        assert_eq!(visible(&d), vec![40, 41, 42, 45, 46]);
+        assert_eq!(visible(&d), vec![40, 41, 42, 45]);
         assert!(d.toggle_fold_at(42));
         assert_eq!(d.fold_header_at(42), Some(false));
+        assert_eq!(d.collapsed_fold_range_at(42), None);
         assert_eq!(visible(&d), vec![40, 41, 42, 43, 44]);
         assert!(d.toggle_fold_at(42));
-        assert_eq!(visible(&d), vec![40, 41, 42, 45, 46]);
+        assert_eq!(visible(&d), vec![40, 41, 42, 45]);
         assert!(d.toggle_fold_at(42));
         assert!(d.cancel_fold_at(43));
         assert_eq!(d.fold_header_at(42), None);
@@ -1007,6 +1026,7 @@ mod tests {
         d.set_display_matches(Some(Arc::new(vec![4, 6, 9])));
         assert_eq!(d.fold_header_at(2), None);
         assert_eq!(d.fold_header_at(4), Some(true));
+        assert_eq!(d.collapsed_fold_range_at(4), Some((2, 7)));
         assert_eq!(d.row_to_file_line(1), Some(9));
         d.set_display_matches(Some(Arc::new(vec![])));
         assert_eq!(d.display_rows(), 0);
