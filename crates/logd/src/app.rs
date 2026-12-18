@@ -38,7 +38,7 @@ use logd_core::{
 
 use crate::i18n::{text, Key, Language};
 use crate::live_log::{LiveLogEvent, LiveLogService};
-use crate::log_view::{Loaded, LogView};
+use crate::log_view::{filter_keyword, AddFilterFromSelection, Loaded, LogView};
 use crate::theme;
 use crate::ui::dock::{
     logd_dock_area, register_logd_panels, FilterDragPreview, FilterPanel, LogPanel, MarkPanel,
@@ -358,6 +358,7 @@ pub struct LogdApp {
     selected_filter: Option<usize>,
     editing_filter: Option<usize>,
     filter_editor_open: bool,
+    show_filter_match_position: bool,
     dock_area: Entity<DockArea>,
     tab_scroll: ScrollHandle,
     filter_panel: Entity<FilterPanel>,
@@ -620,6 +621,7 @@ impl LogdApp {
             selected_filter: None,
             editing_filter: None,
             filter_editor_open: false,
+            show_filter_match_position: true,
             dock_area,
             tab_scroll: ScrollHandle::new(),
             filter_panel,
@@ -993,7 +995,7 @@ impl LogdApp {
                 let catalog_source = loaded.source.clone();
                 let catalog_encoding = catalog_source.encoding();
                 let view = cx.new(|cx| LogView::new(loaded, self.language, window, cx));
-                self.observe_log_view(&view, cx);
+                self.observe_log_view(&view, window, cx);
                 let tab_index = self.tabs.len();
                 self.tabs.push(Tab {
                     view: view.clone(),
@@ -1215,8 +1217,24 @@ impl LogdApp {
         })
     }
 
-    fn observe_log_view(&self, view: &Entity<LogView>, cx: &mut Context<Self>) {
-        cx.observe(view, |this, _, cx| {
+    fn observe_log_view(
+        &self,
+        view: &Entity<LogView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            view,
+            window,
+            |this, _, event: &AddFilterFromSelection, window, cx| {
+                this.begin_add_filter_with_keyword(&event.0, window, cx);
+            },
+        )
+        .detach();
+        cx.observe(view, |this, view, cx| {
+            if this.show_filter_match_position && this.active_view() == Some(&view) {
+                view.update(cx, LogView::prepare_filter_match_position);
+            }
             this.search_results_panel.update(cx, |_, cx| cx.notify());
             this.mark_panel.update(cx, |_, cx| cx.notify());
             cx.notify();
@@ -1325,7 +1343,7 @@ impl LogdApp {
                 let catalog_source = loaded.source.clone();
                 let catalog_encoding = catalog_source.encoding();
                 let view = cx.new(|cx| LogView::new(loaded, self.language, window, cx));
-                self.observe_log_view(&view, cx);
+                self.observe_log_view(&view, window, cx);
                 self.apply_filters_to_view(index, &view, cx);
                 self.apply_search_to_view(&view, cx);
                 self.tabs[index].view = view;
@@ -1354,6 +1372,11 @@ impl LogdApp {
         if index >= self.tabs.len() {
             return;
         }
+        if index != self.active {
+            if let Some(view) = self.active_view() {
+                view.update(cx, |view, _| view.cancel_filter_ordinal());
+            }
+        }
         self.active = index;
         self.tab_scroll.scroll_to_item(index);
         let view = self.tabs[index].view.clone();
@@ -1366,6 +1389,9 @@ impl LogdApp {
                 .any(|filter| filter.scope == FilterScope::CurrentFile)
         {
             self.apply_filters_to_view(index, &view, cx);
+        }
+        if self.show_filter_match_position {
+            view.update(cx, LogView::prepare_filter_match_position);
         }
         cx.notify();
     }
@@ -1628,15 +1654,46 @@ impl LogdApp {
     }
 
     fn begin_add_filter_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(value) = self
+        if let Some(value) = self
             .active_view()
             .and_then(|view| view.read(cx).selected_text(cx))
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        else {
+        {
+            self.begin_add_filter_with_keyword(&value, window, cx);
+        }
+    }
+
+    fn begin_add_filter_with_keyword(
+        &mut self,
+        selection: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(value) = filter_keyword(selection) else {
             return;
         };
+        if self
+            .filters
+            .iter()
+            .any(|filter| filter.text.trim() == value)
+        {
+            let lang = self.language;
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                alert
+                    .title(text(Key::FilterAlreadyExists, lang))
+                    .description(text(Key::FilterAlreadyExistsDetail, lang))
+                    .footer(
+                        DialogFooter::new().child(
+                            Button::new("close-duplicate-filter")
+                                .primary()
+                                .label(text(Key::Close, lang))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                    )
+            });
+            return;
+        }
         self.begin_add_filter(window, cx);
+        let value = value.to_owned();
         self.filter_text
             .update(cx, |state, cx| state.set_value(value, window, cx));
     }
@@ -1809,6 +1866,20 @@ impl LogdApp {
         if let Some(view) = self.active_view().cloned() {
             view.update(cx, |view, cx| view.jump_filter_match(index, forward, cx));
         }
+    }
+
+    fn toggle_filter_match_position(&mut self, cx: &mut Context<Self>) {
+        self.show_filter_match_position = !self.show_filter_match_position;
+        if let Some(view) = self.active_view().cloned() {
+            view.update(cx, |view, cx| {
+                if self.show_filter_match_position {
+                    view.prepare_filter_match_position(cx);
+                } else {
+                    view.cancel_filter_ordinal();
+                }
+            });
+        }
+        cx.notify();
     }
 
     fn delete_selected_filter(&mut self, cx: &mut Context<Self>) {
@@ -3507,6 +3578,8 @@ impl LogdApp {
             filter_font_size,
             filter_counts,
             filter_counts_pending,
+            show_filter_match_position,
+            filter_match_position,
             lang,
         ) = {
             let state = app.read(cx);
@@ -3526,6 +3599,8 @@ impl LogdApp {
                 state.filter_font_size,
                 filter_counts.clone(),
                 active_view.is_some() && filter_counts.is_none(),
+                state.show_filter_match_position,
+                active_view.and_then(|view| view.read(cx).filter_match_position()),
                 state.language,
             )
         };
@@ -3553,6 +3628,8 @@ impl LogdApp {
             .when(editor_open, |column| {
                 column.child(
                     v_flex()
+                        .id("filter-editor")
+                        .min_h_0()
                         .p_2()
                         .gap_2()
                         .border_b_1()
@@ -3763,7 +3840,8 @@ impl LogdApp {
                                                 )),
                                         ),
                                 )),
-                        ),
+                        )
+                        .overflow_y_scrollbar(),
                 )
             })
             .child(
@@ -3928,6 +4006,12 @@ impl LogdApp {
                                                         counts.get(index).copied()
                                                     }),
                                                     filter_counts_pending,
+                                                    show_filter_match_position.then(|| {
+                                                        filter_match_position.filter(|&(active_filter, _)| active_filter == index)
+                                                            .map_or("–".to_string(), |(_, ordinal)| {
+                                                                ordinal.map_or("…".to_string(), group)
+                                                            })
+                                                    }),
                                                     lang,
                                                     palette,
                                                     window,
@@ -4563,6 +4647,7 @@ fn render_filter_row(
     selected: Option<usize>,
     match_count: Option<u64>,
     match_count_pending: bool,
+    match_position: Option<String>,
     lang: Language,
     palette: theme::Palette,
     window: &mut Window,
@@ -4577,6 +4662,7 @@ fn render_filter_row(
     let scope_app = app.clone();
     let previous_app = app.clone();
     let next_app = app.clone();
+    let count_app = app.clone();
     let context_app = app.clone();
     let bounds_panel = panel.clone();
     let can_navigate = filter.is_active() && match_count.is_none_or(|count| count > 0);
@@ -4827,21 +4913,30 @@ fn render_filter_row(
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation()))
-        .child(control_tooltip(
-            ("filter-match-count-tooltip", index),
-            text(Key::FilterMatchCount, lang),
-            h_flex()
+        .child(
+            div()
+                .id(("filter-match-count-control", index))
                 .flex_none()
-                .gap_1()
-                .text_size(px(10.))
-                .text_color(palette.muted)
-                .child(Icon::new(IconName::Search).xsmall())
-                .child(match match_count {
-                    Some(count) => group(count),
-                    None if match_count_pending => "...".to_string(),
-                    None => "-".to_string(),
-                }),
-        ))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Button::new(("filter-match-count", index))
+                        .ghost()
+                        .xsmall()
+                        .text_size(px(10.))
+                        .text_color(palette.muted)
+                        .label(match (match_count, match_position) {
+                            (Some(count), Some(position)) => format!("{position}/{}", group(count)),
+                            (Some(count), None) => group(count),
+                            (None, _) if match_count_pending => "…".to_string(),
+                            (None, _) => "–".to_string(),
+                        })
+                        .tooltip(text(Key::FilterMatchCount, lang))
+                        .on_click(window.listener_for(&count_app, |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_filter_match_position(cx);
+                        })),
+                ),
+        )
         .context_menu(move |menu, window, _| {
             let edit_app = context_app.clone();
             let delete_app = context_app.clone();

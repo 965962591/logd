@@ -28,6 +28,7 @@ use logd_core::{
     CompileOptions, Document, Encoding, FileSource, FilterScanResult, FilterSpec, LineIndex,
     MatcherSet, Progress, Query, RenderRow, ScanOutcome, ScrollTo,
 };
+use rayon::prelude::*;
 
 use crate::i18n::{text, Key, Language};
 use crate::theme;
@@ -121,6 +122,15 @@ struct IncrementalRefreshResults {
     search_matches: Option<Arc<Vec<u64>>>,
 }
 
+pub(crate) struct AddFilterFromSelection(pub(crate) String);
+
+#[derive(Clone, Copy)]
+struct FilterNavigation {
+    filter_index: usize,
+    file_line: u64,
+    ordinal: Option<u64>,
+}
+
 pub struct LogView {
     doc: Document,
     focus: FocusHandle,
@@ -147,7 +157,8 @@ pub struct LogView {
     scan_gen: u64,
     search_scan_gen: u64,
     filter_navigation_gen: u64,
-    last_filter_navigation: Option<(usize, u64)>,
+    last_filter_navigation: Option<FilterNavigation>,
+    filter_ordinal_progress: Option<Arc<Progress>>,
     /// 过滤器变了但这个标签页还没重扫（非活动标签页先记账，切过去再扫）
     dirty: bool,
     /// 正则编译失败之类的提示
@@ -293,6 +304,7 @@ impl LogView {
             search_scan_gen: 0,
             filter_navigation_gen: 0,
             last_filter_navigation: None,
+            filter_ordinal_progress: None,
             dirty: false,
             error: None,
             from_cache: loaded.from_cache,
@@ -596,7 +608,12 @@ impl LogView {
                                 &scan_snapshot_for_build,
                             )
                         });
-                        (source, index, results.flatten())
+                        (
+                            source,
+                            index,
+                            results.flatten(),
+                            append_only.then_some(refresh_line),
+                        )
                     }))
                 })
                 .await;
@@ -607,7 +624,7 @@ impl LogView {
                         return;
                     }
                     this.indexing = None;
-                    if let Ok(Some((source, index, results))) = refreshed {
+                    if let Ok(Some((source, index, results, unchanged_before))) = refreshed {
                         let filters_unchanged =
                             Arc::ptr_eq(this.doc.matcher(), &scan_snapshot.matcher)
                                 && Arc::ptr_eq(
@@ -616,6 +633,11 @@ impl LogView {
                                 );
                         let search_unchanged =
                             Arc::ptr_eq(&this.search_query, &scan_snapshot.query);
+                        this.invalidate_filter_navigation_task();
+                        // An append doesn't change the ordinal before the rebuilt tail.
+                        this.last_filter_navigation = this.last_filter_navigation.filter(|nav| {
+                            unchanged_before.is_some_and(|line| nav.file_line < line)
+                        });
                         this.doc.replace_source_and_index(source, index);
                         this.from_cache = false;
                         let filter_results_ready = filters_unchanged && results.is_some();
@@ -681,6 +703,7 @@ impl LogView {
     /// 换一套过滤器。非活动标签页可以先 [`mark_dirty`]，切过去时再调这个。
     pub fn apply_filters(&mut self, filters: Vec<FilterSpec>, cx: &mut Context<Self>) {
         self.dirty = false;
+        self.invalidate_filter_navigation_task();
         self.last_filter_navigation = None;
         self.filter_match_counts = None;
         self.multi_file_filter_mask = Arc::new(
@@ -975,6 +998,85 @@ impl LogView {
         cx.notify();
     }
 
+    fn current_filter_navigation(&self) -> Option<FilterNavigation> {
+        self.last_filter_navigation
+            .filter(|nav| self.doc.pinned_file_line() == Some(nav.file_line))
+    }
+
+    pub(crate) fn filter_match_position(&self) -> Option<(usize, Option<u64>)> {
+        self.current_filter_navigation()
+            .map(|nav| (nav.filter_index, nav.ordinal))
+    }
+
+    pub(crate) fn cancel_filter_ordinal(&mut self) {
+        if let Some(progress) = self.filter_ordinal_progress.take() {
+            progress.cancel();
+        }
+    }
+
+    fn invalidate_filter_navigation_task(&mut self) {
+        self.filter_navigation_gen = self.filter_navigation_gen.wrapping_add(1);
+        self.cancel_filter_ordinal();
+    }
+
+    pub(crate) fn prepare_filter_match_position(&mut self, cx: &mut Context<Self>) {
+        let Some(nav) = self.current_filter_navigation() else {
+            self.cancel_filter_ordinal();
+            return;
+        };
+        if nav.ordinal.is_some() || self.filter_ordinal_progress.is_some() {
+            return;
+        }
+        let Some(&total) = self
+            .filter_match_counts
+            .as_deref()
+            .and_then(|counts| counts.get(nav.filter_index))
+        else {
+            return;
+        };
+        let Some(filter) = self.doc.matcher().filters().get(nav.filter_index).cloned() else {
+            return;
+        };
+        let source = self.doc.source().clone();
+        let index = self.doc.index().clone();
+        let encoding = self.doc.encoding();
+        let progress = Arc::new(Progress::default());
+        self.filter_ordinal_progress = Some(progress.clone());
+        let worker_progress = progress.clone();
+        cx.spawn(async move |this, cx| {
+            let ordinal = cx
+                .background_executor()
+                .spawn(async move {
+                    let matcher = MatcherSet::new(vec![filter], encoding).ok()?;
+                    filter_match_ordinal(
+                        source.data(),
+                        &index,
+                        &matcher,
+                        nav.file_line,
+                        total,
+                        &worker_progress,
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this
+                    .filter_ordinal_progress
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &progress))
+                {
+                    this.filter_ordinal_progress = None;
+                    this.last_filter_navigation = ordinal.map(|ordinal| FilterNavigation {
+                        ordinal: Some(ordinal),
+                        ..nav
+                    });
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Find the previous/next line hit by one configured filter without
     /// materialising a per-filter line index for every filter. The scan runs
     /// off the UI thread and starts from the centre of the current viewport.
@@ -996,16 +1098,19 @@ impl LogView {
         let viewport = self.doc.viewport();
         let first_visible = self.doc.row_to_file_line(viewport.anchor_line());
         let last_visible = self.doc.row_to_file_line(viewport.last_visible_line());
-        let remembered = self.last_filter_navigation.and_then(|(index, line)| {
-            (index == filter_index
-                && first_visible.is_some_and(|first| line >= first)
-                && last_visible.is_some_and(|last| line <= last))
-            .then_some(line)
+        let remembered = self.current_filter_navigation().filter(|nav| {
+            nav.filter_index == filter_index
+                && first_visible.is_some_and(|first| nav.file_line >= first)
+                && last_visible.is_some_and(|last| nav.file_line <= last)
         });
-        let reference_row = viewport
-            .anchor_line()
-            .saturating_add(viewport.visible_rows() as u64 / 2);
-        let Some(reference_line) = remembered.or_else(|| self.doc.row_to_file_line(reference_row))
+        let reference_row = viewport.anchor_line()
+            + viewport
+                .last_visible_line()
+                .saturating_sub(viewport.anchor_line())
+                / 2;
+        let Some(reference_line) = remembered
+            .map(|nav| nav.file_line)
+            .or_else(|| self.doc.row_to_file_line(reference_row))
         else {
             return;
         };
@@ -1026,13 +1131,35 @@ impl LogView {
                         filter_index,
                         reference_line,
                         forward,
+                        remembered.is_none(),
                     )
                 })
                 .await;
             this.update(cx, |this, cx| {
                 if this.filter_navigation_gen == generation {
                     if let Some(file_line) = found {
-                        this.last_filter_navigation = Some((filter_index, file_line));
+                        // Adjacent navigation can update a known ordinal without another scan.
+                        let ordinal = remembered.and_then(|previous| {
+                            this.last_filter_navigation
+                                .filter(|nav| {
+                                    nav.file_line == previous.file_line
+                                        && nav.filter_index == filter_index
+                                })
+                                .and_then(|nav| nav.ordinal)
+                                .and_then(|ordinal| {
+                                    if forward {
+                                        ordinal.checked_add(1)
+                                    } else {
+                                        ordinal.checked_sub(1)
+                                    }
+                                })
+                        });
+                        this.cancel_filter_ordinal();
+                        this.last_filter_navigation = Some(FilterNavigation {
+                            filter_index,
+                            file_line,
+                            ordinal,
+                        });
                         this.reveal_search_result(file_line, cx);
                     }
                 }
@@ -2551,25 +2678,60 @@ impl Render for LogView {
             .when(show_vertical, |el| el.child(scrollbar))
             .when(show_horizontal, |el| el.child(h_scrollbar))
             .context_menu(move |menu, _window, cx| {
-                let can_copy = context_handle
+                let selection = context_handle
                     .update(cx, |this, cx| {
-                        this.editing_line.is_none() && this.selected_text(cx).is_some()
+                        if this.editing_line.is_some() {
+                            None
+                        } else {
+                            this.selected_text(cx)
+                        }
                     })
-                    .unwrap_or(false);
-                if !can_copy {
+                    .ok()
+                    .flatten();
+                let Some(selection) = selection else {
                     return menu;
-                }
+                };
 
                 let copy_handle = context_handle.clone();
-                menu.item(PopupMenuItem::new(text(Key::Copy, language)).on_click(
+                let menu = menu.item(PopupMenuItem::new(text(Key::Copy, language)).on_click(
                     move |_, _, cx| {
                         copy_handle
                             .update(cx, |this, cx| this.copy_selection(cx))
                             .ok();
                     },
-                ))
+                ));
+                let Some(keyword) = filter_keyword(&selection).map(str::to_owned) else {
+                    return menu;
+                };
+                let add_handle = context_handle.clone();
+                menu.item(
+                    PopupMenuItem::new(text(Key::AddSelectionToFilters, language)).on_click(
+                        move |_, _, cx| {
+                            add_handle
+                                .update(cx, |_, cx| {
+                                    cx.emit(AddFilterFromSelection(keyword.clone()))
+                                })
+                                .ok();
+                        },
+                    ),
+                )
             })
     }
+}
+
+impl EventEmitter<AddFilterFromSelection> for LogView {}
+
+impl Drop for LogView {
+    fn drop(&mut self) {
+        self.cancel_filter_ordinal();
+    }
+}
+
+/// The filter editor and matcher consume a single log-line keyword. Keep the
+/// selected substring intact rather than flattening a multi-line selection.
+pub(crate) fn filter_keyword(selection: &str) -> Option<&str> {
+    let keyword = selection.trim();
+    (!keyword.is_empty() && !keyword.contains(['\r', '\n'])).then_some(keyword)
 }
 
 fn incremental_refresh_results(
@@ -2711,6 +2873,7 @@ fn find_filter_match(
     filter_index: usize,
     reference_line: u64,
     forward: bool,
+    include_reference: bool,
 ) -> Option<u64> {
     const BATCH_LINES: u64 = 4096;
     if filter_index >= matcher.filters().len() || index.total_lines == 0 {
@@ -2720,7 +2883,7 @@ fn find_filter_match(
     let mut hits = Vec::with_capacity(matcher.filters().len());
 
     if forward {
-        let mut first = reference_line.saturating_add(1);
+        let mut first = reference_line.saturating_add(u64::from(!include_reference));
         while first < index.total_lines {
             let count = (index.total_lines - first).min(BATCH_LINES) as usize;
             index.line_spans(data, first, count, &mut spans);
@@ -2733,7 +2896,9 @@ fn find_filter_match(
             first = first.saturating_add(count as u64);
         }
     } else {
-        let mut end = reference_line.min(index.total_lines);
+        let mut end = reference_line
+            .saturating_add(u64::from(include_reference))
+            .min(index.total_lines);
         while end > 0 {
             let first = end.saturating_sub(BATCH_LINES);
             index.line_spans(data, first, (end - first) as usize, &mut spans);
@@ -2747,6 +2912,64 @@ fn find_filter_match(
         }
     }
     None
+}
+
+/// Count only the nearer side of a known hit. Nothing proportional to the
+/// number of matching lines is retained for the ordinal display.
+fn filter_match_ordinal(
+    data: &[u8],
+    index: &LineIndex,
+    matcher: &MatcherSet,
+    file_line: u64,
+    total: u64,
+    progress: &Progress,
+) -> Option<u64> {
+    const BATCH_LINES: u64 = 4096;
+    if progress.is_cancelled() || total == 0 || file_line >= index.total_lines {
+        return None;
+    }
+    if total == index.total_lines {
+        return Some(file_line + 1);
+    }
+    let count_after = index.total_lines - file_line - 1 < file_line;
+    let (start, end) = if count_after {
+        (file_line + 1, index.total_lines)
+    } else {
+        (0, file_line)
+    };
+    let adjacent_count: u64 = index
+        .chunks
+        .par_iter()
+        .map(|chunk| {
+            let mut first = chunk.start_line.max(start);
+            let end = (chunk.start_line + chunk.line_count).min(end);
+            if first >= end {
+                return 0;
+            }
+            let mut spans = Vec::new();
+            let mut hits = Vec::new();
+            let mut count = 0;
+            while first < end && !progress.is_cancelled() {
+                let batch = (end - first).min(BATCH_LINES);
+                index.line_spans(data, first, batch as usize, &mut spans);
+                for &(start, end) in &spans {
+                    matcher.matching_filters(&data[start as usize..end as usize], &mut hits);
+                    count += u64::from(hits.first() == Some(&true));
+                }
+                first += batch;
+            }
+            count
+        })
+        .sum();
+    if progress.is_cancelled() {
+        return None;
+    }
+    let ordinal = if count_after {
+        total.checked_sub(adjacent_count)?
+    } else {
+        adjacent_count + 1
+    };
+    (ordinal > 0 && ordinal <= total).then_some(ordinal)
 }
 
 fn next_char_boundary(text: &str, byte: usize) -> usize {
@@ -2784,8 +3007,9 @@ mod tests {
     };
 
     use super::{
-        find_filter_match, incremental_refresh_results, merge_refreshed_lines, union_sorted,
-        LineSelection, RefreshScanSnapshot, TextPoint, TextSelection,
+        filter_keyword, filter_match_ordinal, find_filter_match, incremental_refresh_results,
+        merge_refreshed_lines, union_sorted, LineSelection, RefreshScanSnapshot, TextPoint,
+        TextSelection,
     };
 
     fn selection(anchor: (u64, usize), active: (u64, usize)) -> TextSelection {
@@ -2909,15 +3133,70 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            find_filter_match(data, &index, &matcher, 0, 1, true),
+            find_filter_match(data, &index, &matcher, 0, 1, true, false),
             Some(3)
         );
         assert_eq!(
-            find_filter_match(data, &index, &matcher, 0, 4, false),
+            find_filter_match(data, &index, &matcher, 0, 4, false, false),
             Some(3)
         );
-        assert_eq!(find_filter_match(data, &index, &matcher, 0, 1, false), None);
-        assert_eq!(find_filter_match(data, &index, &matcher, 1, 0, true), None);
+        assert_eq!(
+            find_filter_match(data, &index, &matcher, 0, 1, false, false),
+            None
+        );
+        assert_eq!(
+            find_filter_match(data, &index, &matcher, 1, 0, true, false),
+            None
+        );
+        assert_eq!(
+            find_filter_match(data, &index, &matcher, 0, 1, true, true),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn selection_for_filter_is_a_nonempty_single_line_keyword() {
+        assert_eq!(filter_keyword("  camera HDR  "), Some("camera HDR"));
+        assert_eq!(filter_keyword("\r\n  "), None);
+        assert_eq!(filter_keyword("camera\r\nHDR"), None);
+    }
+
+    #[test]
+    fn filter_ordinal_counts_matching_lines_not_occurrences_in_either_direction() {
+        let data = b"hit hit\r\nnoise\r\nHIT\r\nnoise\r\nnoise\r\nlast hit";
+        let index = LineIndex::build_head(data, data.len() as u64);
+        let matcher = MatcherSet::new(
+            vec![FilterSpec {
+                text: "hit".into(),
+                excluding: true,
+                ..Default::default()
+            }],
+            logd_core::Encoding::Utf8,
+        )
+        .unwrap();
+        let progress = Progress::default();
+        assert_eq!(
+            filter_match_ordinal(data, &index, &matcher, 0, 3, &progress),
+            Some(1)
+        );
+        assert_eq!(
+            filter_match_ordinal(data, &index, &matcher, 2, 3, &progress),
+            Some(2)
+        );
+        assert_eq!(
+            filter_match_ordinal(data, &index, &matcher, 5, 3, &progress),
+            Some(3)
+        );
+        assert_eq!(
+            filter_match_ordinal(data, &index, &matcher, 6, 3, &progress),
+            None
+        );
+
+        progress.cancel();
+        assert_eq!(
+            filter_match_ordinal(data, &index, &matcher, 2, 3, &progress),
+            None
+        );
     }
 
     #[test]

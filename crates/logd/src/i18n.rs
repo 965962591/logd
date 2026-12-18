@@ -61,6 +61,9 @@ pub enum Key {
     UpdateFailed,
     Restarting,
     AddFilter,
+    AddSelectionToFilters,
+    FilterAlreadyExists,
+    FilterAlreadyExistsDetail,
     EditFilter,
     DeleteFilter,
     SaveFilter,
@@ -204,6 +207,16 @@ pub fn text(key: Key, lang: Language) -> &'static str {
         (Key::Restarting, Language::EnUs) => "Download complete. Restarting...",
         (Key::AddFilter, Language::ZhCn) => "新增过滤器",
         (Key::AddFilter, Language::EnUs) => "Add Filter",
+        (Key::AddSelectionToFilters, Language::ZhCn) => "添加到过滤器",
+        (Key::AddSelectionToFilters, Language::EnUs) => "Add to Filters",
+        (Key::FilterAlreadyExists, Language::ZhCn) => "过滤器已存在",
+        (Key::FilterAlreadyExists, Language::EnUs) => "Filter already exists",
+        (Key::FilterAlreadyExistsDetail, Language::ZhCn) => {
+            "已有使用相同关键词的过滤器，未重复添加。"
+        }
+        (Key::FilterAlreadyExistsDetail, Language::EnUs) => {
+            "A filter already uses this keyword. No duplicate was added."
+        }
         (Key::EditFilter, Language::ZhCn) => "编辑",
         (Key::EditFilter, Language::EnUs) => "Edit",
         (Key::DeleteFilter, Language::ZhCn) => "删除",
@@ -274,8 +287,12 @@ pub fn text(key: Key, lang: Language) -> &'static str {
         (Key::FilterRegex, Language::EnUs) => "Use regular expression",
         (Key::FilterCaseSensitive, Language::ZhCn) => "区分大小写",
         (Key::FilterCaseSensitive, Language::EnUs) => "Match case",
-        (Key::FilterMatchCount, Language::ZhCn) => "当前文件命中行数",
-        (Key::FilterMatchCount, Language::EnUs) => "Matching lines in the current file",
+        (Key::FilterMatchCount, Language::ZhCn) => {
+            "当前文件命中行数。点击切换总数或当前序号 / 总数。"
+        }
+        (Key::FilterMatchCount, Language::EnUs) => {
+            "Matching lines in the current file. Click to toggle total or current / total."
+        }
         (Key::PreviousFilterMatch, Language::ZhCn) => "上一个匹配日志",
         (Key::PreviousFilterMatch, Language::EnUs) => "Previous matching log",
         (Key::NextFilterMatch, Language::ZhCn) => "下一个匹配日志",
