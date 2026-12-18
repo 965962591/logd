@@ -6,7 +6,7 @@
 //! 「行」有两个坐标系，混了就会显示错行号：
 //! - **文件行号**（`file_line`）：文件里的真实行号，0-based。行号槽里显示的是这个 +1。
 //! - **视图行号**（`row`）：当前列表里的第几项。显示全部时等于文件行号；
-//!   仅显示筛选结果时对应命中数组，另外允许插入一条用户锁定的文件行。
+//!   仅显示筛选结果时对应命中数组、临时展开的区间和用户锁定的文件行。
 
 use std::sync::Arc;
 
@@ -37,6 +37,22 @@ struct ViewAnchor {
     pixel_offset: f32,
 }
 
+/// A revealed interval between consecutive results, excluding both hits.
+/// Only one entry is needed, regardless of how many lines the gap contains.
+struct ExpandedGap {
+    start: u64,
+    end: u64,
+    /// Position in the filtered view before accounting for the single pin.
+    row: u64,
+    extra_before: u64,
+}
+
+impl ExpandedGap {
+    fn len(&self) -> u64 {
+        self.end - self.start
+    }
+}
+
 pub struct Document {
     source: Arc<FileSource>,
     index: Arc<LineIndex>,
@@ -48,6 +64,7 @@ pub struct Document {
     display_matches: Option<Arc<Vec<u64>>>,
     /// UI 的「仅显示筛选结果」开关。
     show_only_filtered: bool,
+    expanded_gaps: Vec<ExpandedGap>,
     /// The clicked file line and its preferred position within the viewport.
     pinned_line: Option<ViewAnchor>,
     /// Virtual insertion into display_matches; never copy the result array.
@@ -71,6 +88,7 @@ impl Document {
             matches: None,
             display_matches: None,
             show_only_filtered: false,
+            expanded_gaps: Vec::new(),
             pinned_line: None,
             pinned_match_row: None,
             last_restored_scroll: (0, 0.0),
@@ -95,6 +113,7 @@ impl Document {
             self.encoding = enc;
             self.matches = None;
             self.display_matches = None;
+            self.expanded_gaps.clear();
             self.restore_view_anchor(keep);
         }
     }
@@ -153,7 +172,13 @@ impl Document {
     /// 当前视图里有多少项。
     pub fn display_rows(&self) -> u64 {
         match self.active_matches() {
-            Some(m) => m.len() as u64 + u64::from(self.pinned_match_row.is_some()),
+            Some(m) => {
+                let extra = self
+                    .expanded_gaps
+                    .last()
+                    .map_or(0, |gap| gap.extra_before + gap.len());
+                m.len() as u64 + extra + u64::from(self.pinned_match_row.is_some())
+            }
             None => self.index.total_lines,
         }
     }
@@ -186,6 +211,7 @@ impl Document {
         self.index = index;
         self.matches = None;
         self.display_matches = None;
+        self.expanded_gaps.clear();
         self.restore_view_anchor(keep);
         if follow_tail {
             self.viewport.scroll_to_bottom();
@@ -198,6 +224,7 @@ impl Document {
         self.matcher = matcher;
         self.matches = None;
         self.display_matches = None;
+        self.expanded_gaps.clear();
         self.restore_view_anchor(keep);
     }
 
@@ -205,6 +232,7 @@ impl Document {
         let keep = self.view_anchor();
         self.matches = matches.clone();
         self.display_matches = matches;
+        self.rebuild_expanded_gaps();
         self.restore_view_anchor(keep);
     }
 
@@ -213,6 +241,7 @@ impl Document {
     pub fn set_display_matches(&mut self, matches: Option<Arc<Vec<u64>>>) {
         let keep = self.view_anchor();
         self.display_matches = matches;
+        self.rebuild_expanded_gaps();
         self.restore_view_anchor(keep);
     }
 
@@ -224,7 +253,87 @@ impl Document {
         }
         let keep = self.view_anchor();
         self.show_only_filtered = on;
+        if !on {
+            self.expanded_gaps.clear();
+        }
         self.restore_view_anchor(keep);
+    }
+
+    /// Return whether the gap before/after this real result is expanded.
+    /// Adjacent hits, file edges and virtual rows have no such gap.
+    pub fn result_gap_expanded(&self, file_line: u64, after: bool) -> Option<bool> {
+        let (start, _) = self.result_gap(file_line, after)?;
+        Some(
+            self.expanded_gaps
+                .binary_search_by_key(&start, |gap| gap.start)
+                .is_ok(),
+        )
+    }
+
+    /// Change presentation only; counts, exports and the result arrays stay untouched.
+    pub fn set_result_gap_expanded(&mut self, file_line: u64, after: bool, expanded: bool) -> bool {
+        let Some((start, end)) = self.result_gap(file_line, after) else {
+            return false;
+        };
+        let keep = ViewAnchor {
+            file_line,
+            row_offset: self
+                .file_line_to_row(file_line)
+                .saturating_sub(self.viewport.anchor_line()),
+            pixel_offset: self.viewport.pixel_offset(),
+        };
+        match self
+            .expanded_gaps
+            .binary_search_by_key(&start, |gap| gap.start)
+        {
+            Err(index) if expanded => self.expanded_gaps.insert(
+                index,
+                ExpandedGap {
+                    start,
+                    end,
+                    row: 0,
+                    extra_before: 0,
+                },
+            ),
+            Ok(index) if !expanded => {
+                self.expanded_gaps.remove(index);
+            }
+            _ => return false,
+        }
+        self.rebuild_expanded_gaps();
+        self.restore_view_anchor(Some(keep));
+        true
+    }
+
+    fn result_gap(&self, file_line: u64, after: bool) -> Option<(u64, u64)> {
+        let matches = self.active_matches()?;
+        let row = matches.binary_search(&file_line).ok()?;
+        let (left, right) = if after {
+            (file_line, *matches.get(row + 1)?)
+        } else {
+            (*matches.get(row.checked_sub(1)?)?, file_line)
+        };
+        (left + 1 < right).then_some((left + 1, right))
+    }
+
+    fn rebuild_expanded_gaps(&mut self) {
+        let Some(matches) = &self.display_matches else {
+            self.expanded_gaps.clear();
+            return;
+        };
+        let mut extra = 0;
+        self.expanded_gaps.retain_mut(|gap| {
+            let Ok(left) = matches.binary_search(&(gap.start - 1)) else {
+                return false;
+            };
+            if matches.get(left + 1) != Some(&gap.end) || gap.end >= self.index.total_lines {
+                return false;
+            }
+            gap.row = (left + 1) as u64 + extra;
+            gap.extra_before = extra;
+            extra += gap.len();
+            true
+        });
     }
 
     /// On the owning thread, retain one valid file line across display changes,
@@ -258,10 +367,16 @@ impl Document {
         }
         self.pinned_match_row = self.pinned_line.and_then(|pin| {
             let matches = self.active_matches()?;
-            matches
-                .binary_search(&pin.file_line)
-                .err()
-                .map(|row| row as u64)
+            let row = matches.binary_search(&pin.file_line).err()? as u64;
+            let preceding = self
+                .expanded_gaps
+                .partition_point(|gap| gap.start <= pin.file_line);
+            if let Some(gap) = preceding.checked_sub(1).map(|i| &self.expanded_gaps[i]) {
+                if pin.file_line < gap.end {
+                    return None;
+                }
+            }
+            Some(row + self.expanded_rows_before(pin.file_line))
         });
         let n = self.display_rows();
         self.viewport.set_total_lines(n);
@@ -311,6 +426,16 @@ impl Document {
 
     // ---- 坐标换算 ----
 
+    fn expanded_rows_before(&self, file_line: u64) -> u64 {
+        let preceding = self
+            .expanded_gaps
+            .partition_point(|gap| gap.start < file_line);
+        preceding.checked_sub(1).map_or(0, |i| {
+            let gap = &self.expanded_gaps[i];
+            gap.extra_before + file_line.min(gap.end) - gap.start
+        })
+    }
+
     /// 视图行号 → 文件行号。
     pub fn row_to_file_line(&self, row: u64) -> Option<u64> {
         match self.active_matches() {
@@ -321,6 +446,17 @@ impl Document {
                     }
                     Some(pin_row) if row > pin_row => row - 1,
                     _ => row,
+                };
+                let preceding = self.expanded_gaps.partition_point(|gap| gap.row <= row);
+                let row = if let Some(i) = preceding.checked_sub(1) {
+                    let gap = &self.expanded_gaps[i];
+                    let offset = row - gap.row;
+                    if offset < gap.len() {
+                        return Some(gap.start + offset);
+                    }
+                    row - gap.extra_before - gap.len()
+                } else {
+                    row
                 };
                 m.get(row as usize).copied()
             }
@@ -333,12 +469,13 @@ impl Document {
         match self.active_matches() {
             Some(m) => {
                 let row = m.partition_point(|&l| l < file_line) as u64;
-                row + u64::from(
-                    self.pinned_match_row.is_some()
-                        && self
-                            .pinned_line
-                            .is_some_and(|pin| pin.file_line < file_line),
-                )
+                row + self.expanded_rows_before(file_line)
+                    + u64::from(
+                        self.pinned_match_row.is_some()
+                            && self
+                                .pinned_line
+                                .is_some_and(|pin| pin.file_line < file_line),
+                    )
             }
             None => file_line,
         }
@@ -398,17 +535,22 @@ impl Document {
         let mut search_spans = Vec::new();
 
         match self.active_matches() {
-            // 筛选视图：命中行号是跳跃的，只能逐行定位
+            // Locate each visible run once, including contiguous context rows.
             Some(_) => {
-                for row in first..first + count as u64 {
-                    let Some(file_line) = self.row_to_file_line(row) else {
-                        continue;
-                    };
+                let mut lines = (first..first + count as u64)
+                    .map_while(|row| self.row_to_file_line(row))
+                    .peekable();
+                while let Some(file_line) = lines.next() {
+                    let mut run = 1;
+                    while lines.peek() == Some(&(file_line + run as u64)) {
+                        lines.next();
+                        run += 1;
+                    }
                     self.index
-                        .line_spans(self.source.data(), file_line, 1, &mut line_buf);
-                    if let Some(&(s, e)) = line_buf.first() {
+                        .line_spans(self.source.data(), file_line, run, &mut line_buf);
+                    for (offset, &(s, e)) in line_buf.iter().enumerate() {
                         out.push(self.make_row(
-                            file_line,
+                            file_line + offset as u64,
                             s,
                             e,
                             &mut spans,
@@ -706,6 +848,82 @@ mod tests {
         );
         d.set_display_matches(Some(Arc::new(vec![])));
         assert_eq!(d.rows()[0].file_line, 30);
+    }
+
+    #[test]
+    fn revealed_gaps_are_sorted_and_do_not_change_real_matches() {
+        let mut d = sample();
+        let matches = Arc::new(vec![10, 20, 27, 28, 35, 42]);
+        d.set_matches(Some(matches.clone()));
+        d.set_show_only_filtered(true);
+        d.pin_file_line(14);
+        assert_eq!(d.result_gap_expanded(10, false), None);
+        assert_eq!(d.result_gap_expanded(42, true), None);
+        assert_eq!(d.result_gap_expanded(27, true), None);
+        assert_eq!(d.result_gap_expanded(14, true), None);
+        assert_eq!(d.result_gap_expanded(10, true), Some(false));
+        assert!(d.set_result_gap_expanded(35, false, true));
+        assert!(d.set_result_gap_expanded(10, true, true));
+        assert_eq!(d.result_gap_expanded(20, false), Some(true));
+        assert!(!d.set_result_gap_expanded(20, false, true));
+
+        for pin in [14, 33, 23, 5, 49] {
+            d.pin_file_line(pin);
+            let mut expected = (10..=20)
+                .chain(27..=35)
+                .chain([42, pin])
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(d.display_rows(), expected.len() as u64);
+            for (row, &line) in expected.iter().enumerate() {
+                assert_eq!(d.row_to_file_line(row as u64), Some(line));
+            }
+            for line in 0..=50 {
+                assert_eq!(
+                    d.file_line_to_row(line),
+                    expected.partition_point(|&n| n < line) as u64
+                );
+            }
+            assert_eq!(d.row_to_file_line(expected.len() as u64), None);
+        }
+        assert!(Arc::ptr_eq(&d.matched_lines().unwrap(), &matches));
+        assert_eq!(d.match_count(), Some(6));
+        assert!(d.set_result_gap_expanded(20, false, false));
+        assert_eq!(d.result_gap_expanded(10, true), Some(false));
+        assert_eq!(d.result_gap_expanded(35, false), Some(true));
+    }
+
+    #[test]
+    fn expanding_keeps_the_clicked_result_at_its_screen_offset() {
+        let mut d = sample();
+        d.set_matches(Some(Arc::new(vec![10, 30, 40, 50, 60, 70, 80])));
+        d.set_show_only_filtered(true);
+        d.viewport_mut().scroll_by_pixels(3.0);
+        assert!(d.set_result_gap_expanded(30, false, true));
+        assert_eq!(d.viewport().pixel_offset(), 3.0);
+        assert_eq!(d.file_line_to_row(30) - d.viewport().anchor_line(), 1);
+        let visible: Vec<_> = d.rows().into_iter().map(|r| r.file_line).collect();
+        assert_eq!(visible, [29, 30, 40, 50, 60, 70]);
+        assert!(d.set_result_gap_expanded(30, false, false));
+        assert_eq!(d.file_line_to_row(30) - d.viewport().anchor_line(), 1);
+    }
+
+    #[test]
+    fn gaps_are_invalidated_when_results_change_or_filter_view_is_disabled() {
+        let mut d = sample();
+        d.set_matches(Some(Arc::new(vec![10, 20, 30])));
+        d.set_show_only_filtered(true);
+        d.set_result_gap_expanded(20, false, true);
+        d.set_result_gap_expanded(20, true, true);
+        d.set_display_matches(Some(Arc::new(vec![10, 15, 20, 30])));
+        assert_eq!(d.result_gap_expanded(20, false), Some(false));
+        assert_eq!(d.result_gap_expanded(20, true), Some(true));
+        assert_eq!(d.display_rows(), 13);
+        d.set_show_only_filtered(false);
+        assert_eq!(d.result_gap_expanded(20, true), None);
+        d.set_show_only_filtered(true);
+        assert_eq!(d.display_rows(), 4);
     }
 
     #[test]

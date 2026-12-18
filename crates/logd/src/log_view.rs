@@ -2677,44 +2677,86 @@ impl Render for LogView {
             )
             .when(show_vertical, |el| el.child(scrollbar))
             .when(show_horizontal, |el| el.child(h_scrollbar))
-            .context_menu(move |menu, _window, cx| {
-                let selection = context_handle
-                    .update(cx, |this, cx| {
-                        if this.editing_line.is_some() {
-                            None
-                        } else {
-                            this.selected_text(cx)
-                        }
-                    })
-                    .ok()
-                    .flatten();
-                let Some(selection) = selection else {
+            .context_menu(move |mut menu, window, cx| {
+                let position = window.mouse_position();
+                let Ok((selection, file_line)) = context_handle.update(cx, |this, cx| {
+                    let selection = if this.editing_line.is_some() {
+                        None
+                    } else {
+                        this.selected_text(cx)
+                    };
+                    let file_line = this
+                        .last_area
+                        .contains(&position)
+                        .then(|| this.row_at_y(f32::from(position.y)))
+                        .flatten()
+                        .and_then(|row| this.doc.row_to_file_line(row));
+                    (selection, file_line)
+                }) else {
                     return menu;
                 };
 
-                let copy_handle = context_handle.clone();
-                let menu = menu.item(PopupMenuItem::new(text(Key::Copy, language)).on_click(
-                    move |_, _, cx| {
-                        copy_handle
-                            .update(cx, |this, cx| this.copy_selection(cx))
-                            .ok();
-                    },
-                ));
-                let Some(keyword) = filter_keyword(&selection).map(str::to_owned) else {
+                if let Some(selection) = &selection {
+                    let copy_handle = context_handle.clone();
+                    menu = menu.item(PopupMenuItem::new(text(Key::Copy, language)).on_click(
+                        move |_, _, cx| {
+                            copy_handle
+                                .update(cx, |this, cx| this.copy_selection(cx))
+                                .ok();
+                        },
+                    ));
+                    if let Some(keyword) = filter_keyword(selection).map(str::to_owned) {
+                        let add_handle = context_handle.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(text(Key::AddSelectionToFilters, language))
+                                .on_click(move |_, _, cx| {
+                                    add_handle
+                                        .update(cx, |_, cx| {
+                                            cx.emit(AddFilterFromSelection(keyword.clone()))
+                                        })
+                                        .ok();
+                                }),
+                        );
+                    }
+                }
+
+                let Some(file_line) = file_line else {
                     return menu;
                 };
-                let add_handle = context_handle.clone();
-                menu.item(
-                    PopupMenuItem::new(text(Key::AddSelectionToFilters, language)).on_click(
+                let Some(view) = context_handle.upgrade() else {
+                    return menu;
+                };
+                let doc = &view.read(cx).doc;
+                let before = doc.result_gap_expanded(file_line, false);
+                let after = doc.result_gap_expanded(file_line, true);
+                if selection.is_some() && (before.is_some() || after.is_some()) {
+                    menu = menu.separator();
+                }
+                for (after, expanded) in [(false, before), (true, after)] {
+                    let Some(expanded) = expanded else { continue };
+                    let label = match (after, expanded) {
+                        (false, false) => Key::ShowLogsBeforeResult,
+                        (true, false) => Key::ShowLogsAfterResult,
+                        (false, true) => Key::HideLogsBeforeResult,
+                        (true, true) => Key::HideLogsAfterResult,
+                    };
+                    let handle = context_handle.clone();
+                    menu = menu.item(PopupMenuItem::new(text(label, language)).on_click(
                         move |_, _, cx| {
-                            add_handle
-                                .update(cx, |_, cx| {
-                                    cx.emit(AddFilterFromSelection(keyword.clone()))
+                            handle
+                                .update(cx, |this, cx| {
+                                    if this
+                                        .doc
+                                        .set_result_gap_expanded(file_line, after, !expanded)
+                                    {
+                                        cx.notify();
+                                    }
                                 })
                                 .ok();
                         },
-                    ),
-                )
+                    ));
+                }
+                menu
             })
     }
 }
