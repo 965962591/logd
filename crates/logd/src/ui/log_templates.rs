@@ -4,14 +4,15 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
-use logd_core::LogTemplateReport;
+use logd_core::{LogTemplate, LogTemplateReport};
 use std::sync::Arc;
 
 use super::{close_tool_panel_button, visibility_state, LOG_TEMPLATES_PANEL};
-use crate::app::{LogdApp, TemplateState};
+use crate::app::{LogdApp, TemplateHitView, TemplateState};
 use crate::i18n::{text, text_args, Key, Language};
 use crate::theme;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState};
@@ -23,6 +24,8 @@ pub struct LogTemplatesPanel {
     identity: Option<(EntityId, u64)>,
     selected: Option<usize>,
     scroll: UniformListScrollHandle,
+    hit_scroll: UniformListScrollHandle,
+    hit_position: Option<(EntityId, u64, usize, u64, usize)>,
 }
 
 impl LogTemplatesPanel {
@@ -34,6 +37,8 @@ impl LogTemplatesPanel {
             identity: None,
             selected: None,
             scroll: UniformListScrollHandle::new(),
+            hit_scroll: UniformListScrollHandle::new(),
+            hit_position: None,
         }
     }
 
@@ -64,6 +69,7 @@ impl LogTemplatesPanel {
         let selected = self.selected;
         let identity = self.identity;
         let panel = cx.entity().downgrade();
+        let app = self.app.clone();
         let scroll = self.scroll.clone();
         let list = uniform_list(
             "log-template-rows",
@@ -79,6 +85,7 @@ impl LogTemplatesPanel {
                             format!("{share:.2}%")
                         };
                         let panel = panel.clone();
+                        let app = app.clone();
                         h_flex()
                             .id(("log-template-row", i))
                             .role(Role::Button)
@@ -122,6 +129,20 @@ impl LogTemplatesPanel {
                                         cx.notify();
                                     }
                                 });
+                            })
+                            .context_menu(move |menu, _, _| {
+                                let app = app.clone();
+                                menu.item(
+                                    PopupMenuItem::new(text(Key::TemplateViewHits, lang)).on_click(
+                                        move |_, _, cx| {
+                                            if let Some(identity) = identity {
+                                                _ = app.update(cx, |app, cx| {
+                                                    app.open_template_hits(identity, i, cx)
+                                                });
+                                            }
+                                        },
+                                    ),
+                                )
                             })
                     })
                     .collect::<Vec<_>>()
@@ -174,6 +195,200 @@ impl LogTemplatesPanel {
                             .child(
                                 Scrollbar::vertical(&scroll)
                                     .id("log-template-scroll")
+                                    .mode(ScrollbarMode::Always)
+                                    .viewport_from_layout(),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_hits(
+        &mut self,
+        view: TemplateHitView,
+        template: &LogTemplate,
+        identity: (EntityId, u64),
+        lang: Language,
+        palette: theme::Palette,
+    ) -> impl IntoElement {
+        let position = (
+            identity.0,
+            identity.1,
+            view.template,
+            view.first,
+            view.selected,
+        );
+        if self.hit_position != Some(position) {
+            self.hit_position = Some(position);
+            self.hit_scroll
+                .scroll_to_item(view.selected, ScrollStrategy::Nearest);
+        }
+        let app = self.app.clone();
+        let back = Button::new("log-template-back")
+            .small()
+            .label(text(Key::TemplateBack, lang))
+            .on_click(move |_, _, cx| {
+                _ = app.update(cx, |app, cx| app.close_template_hits(identity, cx));
+            });
+        let end = view.first + view.hits.len() as u64;
+        let selected = view.first + view.selected as u64;
+        let position = if view.hits.is_empty() {
+            0
+        } else {
+            selected + 1
+        };
+        let button = |id: &'static str, key, backwards, by_page, enabled: bool| {
+            let app = self.app.clone();
+            Button::new(id)
+                .small()
+                .label(text(key, lang))
+                .disabled(view.loading || !enabled)
+                .on_click(move |_, _, cx| {
+                    _ = app.update(cx, |app, cx| {
+                        app.step_template_hit(identity, backwards, by_page, cx)
+                    });
+                })
+        };
+        let app = self.app.clone();
+        let controls = h_flex()
+            .px_2()
+            .py_1()
+            .flex_wrap()
+            .gap_2()
+            .child(back)
+            .child(button(
+                "template-prev-hit",
+                Key::TemplatePreviousHit,
+                true,
+                false,
+                position > 1,
+            ))
+            .child(button(
+                "template-next-hit",
+                Key::TemplateNextHit,
+                false,
+                false,
+                position > 0 && position < template.count,
+            ))
+            .child(button(
+                "template-prev-page",
+                Key::TemplatePreviousPage,
+                true,
+                true,
+                view.first > 0,
+            ))
+            .child(button(
+                "template-next-page",
+                Key::TemplateNextPage,
+                false,
+                true,
+                end > 0 && end < template.count,
+            ))
+            .when(view.loading, |bar| {
+                bar.child(
+                    Button::new("template-cancel-hits")
+                        .small()
+                        .label(text(Key::Cancel, lang))
+                        .on_click(move |_, _, cx| {
+                            _ = app.update(cx, |app, cx| app.cancel_template_hits(identity, cx));
+                        }),
+                )
+            });
+        let signature = template.tag.as_ref().map_or_else(
+            || template.template.clone(),
+            |tag| format!("{tag}  |  {}", template.template),
+        );
+        let status_text = if view.loading {
+            text(Key::TemplateHitsLoading, lang).to_owned()
+        } else if view.failed {
+            text(Key::TemplateHitsFailed, lang).to_owned()
+        } else {
+            text_args(
+                Key::TemplateHitPosition,
+                lang,
+                [
+                    ("position", position),
+                    ("total", template.count),
+                    ("first", view.first + 1),
+                    ("last", end),
+                ],
+            )
+        };
+        let list_scroll = self.hit_scroll.clone();
+        let app = self.app.clone();
+        let list = uniform_list("template-hit-list", view.hits.len(), move |range, _, _| {
+            range
+                .map(|i| {
+                    let hit = &view.hits[i];
+                    let ordinal = view.first + i as u64;
+                    let app = app.clone();
+                    h_flex()
+                        .id(("template-hit", i))
+                        .role(Role::Button)
+                        .aria_label(format!("{}: {}", hit.line + 1, hit.preview))
+                        .h(px(24.))
+                        .w_full()
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .when(view.selected == i, |row| row.bg(palette.selection))
+                        .hover(|style| style.bg(palette.control_hover))
+                        .child(cell((hit.line + 1).to_string(), 76.))
+                        .child(pattern_cell(hit.preview.clone()))
+                        .on_click(move |_, _, cx| {
+                            _ = app.update(cx, |app, cx| {
+                                app.select_template_hit(identity, ordinal, cx)
+                            });
+                        })
+                })
+                .collect::<Vec<_>>()
+        })
+        .size_full()
+        .track_scroll(&list_scroll);
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .track_focus(&self.focus)
+            .overflow_hidden()
+            .bg(palette.background)
+            .text_color(palette.foreground)
+            .text_sm()
+            .child(controls)
+            .child(pattern_cell(signature).flex_none().mx_2())
+            .child(status(
+                "template-hit-position",
+                status_text,
+                if view.failed {
+                    palette.danger
+                } else {
+                    palette.muted
+                },
+            ))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .right(Scrollbar::width())
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(Scrollbar::width())
+                            .child(
+                                Scrollbar::vertical(&list_scroll)
+                                    .id("template-hit-scroll")
                                     .mode(ScrollbarMode::Always)
                                     .viewport_from_layout(),
                             ),
@@ -256,10 +471,13 @@ impl Render for LogTemplatesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.language(cx);
         let palette = theme::palette(cx);
-        let state = self
-            .app
-            .upgrade()
+        let app = self.app.upgrade();
+        let state = app
+            .as_ref()
             .and_then(|app| app.read(cx).log_template_state(cx));
+        let hits = app
+            .as_ref()
+            .and_then(|app| app.read(cx).template_hit_view(cx));
         let identity = state
             .as_ref()
             .map(|(tab, generation, _, _)| (*tab, *generation));
@@ -268,6 +486,17 @@ impl Render for LogTemplatesPanel {
             self.selected = None;
             self.scroll = UniformListScrollHandle::new();
         }
+        if let (Some(identity), Some(hits), Some((_, _, _, TemplateState::Done(report)))) =
+            (identity, hits, state.as_ref())
+        {
+            if let Some(template) = report.templates.get(hits.template) {
+                self.selected = Some(hits.template);
+                return self
+                    .render_hits(hits, template, identity, lang, palette)
+                    .into_any_element();
+            }
+        }
+        self.hit_position = None;
         let filtered = state.as_ref().is_some_and(|(_, _, filtered, _)| *filtered);
         let state = state.map(|(_, _, _, state)| state);
         let running = matches!(&state, Some(TemplateState::Running(_)));
@@ -323,13 +552,15 @@ impl Render for LogTemplatesPanel {
             Some(TemplateState::Idle) => text(Key::TemplateIdle, lang).to_owned(),
             Some(TemplateState::Cancelled) => text(Key::TemplateCancelled, lang).to_owned(),
             Some(TemplateState::Failed(error)) => {
-                return root.child(
-                    v_flex()
-                        .px_2()
-                        .text_color(palette.danger)
-                        .child(text(Key::TemplateFailed, lang))
-                        .child(error.to_string()),
-                );
+                return root
+                    .child(
+                        v_flex()
+                            .px_2()
+                            .text_color(palette.danger)
+                            .child(text(Key::TemplateFailed, lang))
+                            .child(error.to_string()),
+                    )
+                    .into_any_element();
             }
             Some(TemplateState::Running(progress)) => {
                 let (bytes, total) = (progress.done(), progress.total());
@@ -368,17 +599,19 @@ impl Render for LogTemplatesPanel {
                     } else {
                         Key::TemplateNoRepeats
                     };
-                    return root.child(status(
-                        "log-template-empty",
-                        text(empty, lang),
-                        palette.muted,
-                    ));
+                    return root
+                        .child(status(
+                            "log-template-empty",
+                            text(empty, lang),
+                            palette.muted,
+                        ))
+                        .into_any_element();
                 }
                 if !report.templates.is_empty() {
                     let sample = self.selected.and_then(|i| report.templates.get(i));
                     root = root.child(self.render_table(report.clone(), lang, palette, cx));
-                    if let (Some(sample), Some((id, generation)), Some(app)) =
-                        (sample, identity, self.app.upgrade())
+                    if let (Some(sample), Some(row), Some((id, generation)), Some(app)) =
+                        (sample, self.selected, identity, self.app.upgrade())
                     {
                         let source = app.read(cx);
                         let samples = sample
@@ -411,22 +644,43 @@ impl Render for LogTemplatesPanel {
                                 )
                             })
                             .collect::<Vec<_>>();
+                        let app = self.app.clone();
                         root = root.child(
                             v_flex()
                                 .border_t_1()
                                 .border_color(palette.border)
-                                .child(status(
-                                    "log-template-sample-hint",
-                                    text(Key::TemplateSampleHint, lang),
-                                    palette.muted,
-                                ))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .pr_2()
+                                        .child(status(
+                                            "log-template-sample-hint",
+                                            text(Key::TemplateSampleHint, lang),
+                                            palette.muted,
+                                        ))
+                                        .child(
+                                            Button::new("open-template-hits")
+                                                .small()
+                                                .label(text(Key::TemplateViewHits, lang))
+                                                .on_click(move |_, _, cx| {
+                                                    _ = app.update(cx, |app, cx| {
+                                                        app.open_template_hits(
+                                                            (id, generation),
+                                                            row,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }),
+                                        ),
+                                )
                                 .children(samples),
                         );
                     }
                 }
-                return root;
+                return root.into_any_element();
             }
         };
         root.child(status("log-template-status", message, palette.muted))
+            .into_any_element()
     }
 }

@@ -9,6 +9,7 @@ const SETTINGS_FILE: &str = "settings.conf";
 const DOCK_LAYOUT_FILE: &str = "dock-layout.json";
 const RECENT_FILES_FILE: &str = "recent-files.json";
 const SEARCH_HISTORY_FILE: &str = "search-history.json";
+const FILTER_GROUP_ORDER_FILE: &str = "filter-group-order.json";
 const THEME_FILE: &str = "theme.conf";
 const MAX_RECENT_FILES: usize = 10;
 pub const MAX_SEARCH_HISTORY: usize = 20;
@@ -85,6 +86,37 @@ pub fn load_recent_files() -> Vec<PathBuf> {
     read_cache_file(RECENT_FILES_FILE)
         .map(|contents| parse_recent_files(&contents))
         .unwrap_or_default()
+}
+
+pub fn load_filter_group_order() -> Vec<String> {
+    read_cache_file(FILTER_GROUP_ORDER_FILE)
+        .map(|contents| parse_filter_group_order(&contents))
+        .unwrap_or_default()
+}
+
+pub fn save_filter_group_order(groups: &[String]) -> io::Result<()> {
+    let path = cache_file_path(FILTER_GROUP_ORDER_FILE).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "executable cache directory not found",
+        )
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let contents = serde_json::to_vec(groups)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    std::fs::write(path, contents)
+}
+
+fn parse_filter_group_order(contents: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    serde_json::from_str::<Vec<String>>(contents)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| seen.insert(name.clone()))
+        .collect()
 }
 
 pub fn save_recent_files(paths: &[PathBuf]) -> io::Result<()> {
@@ -245,6 +277,15 @@ fn parse_search_history(contents: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_order_keeps_ungrouped_and_ignores_duplicates() {
+        assert_eq!(
+            parse_filter_group_order(r#"["Camera", "", " 音频 ", "Camera", ""]"#),
+            ["Camera", "", "音频"]
+        );
+        assert!(parse_filter_group_order("broken").is_empty());
+    }
 
     #[test]
     fn parses_saved_filter_placement() {

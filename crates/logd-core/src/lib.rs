@@ -25,7 +25,10 @@ pub use autocomplete::{
 };
 pub use document::{Document, RenderRow};
 pub use index::{ChunkIndex, LineIndex, ANCHOR_STRIDE};
-pub use log_templates::{mine_log_templates, LogTemplate, LogTemplateReport};
+pub use log_templates::{
+    mine_log_templates, read_template_hits, LogTemplate, LogTemplateReport, TemplateHit,
+    TemplateHitCursor, TEMPLATE_HIT_PAGE_SIZE,
+};
 pub use logd::LogdFile;
 pub use logline::{Level, LogLine, Ts};
 pub use matcher::{FilterScope, FilterSpec, HighlightMode, MatcherSet, Span, Verdict};

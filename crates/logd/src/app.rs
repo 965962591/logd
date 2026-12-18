@@ -32,9 +32,10 @@ use gpui_kit::component::{
     InteractiveElementExt as _, Placement, Selectable as _, Sizable, WindowExt as _,
 };
 use logd_core::{
-    fuzzy_score, mine_log_templates, Encoding, FieldCatalog, FileSource, FilterScope, FilterSpec,
-    HighlightMode, LogTemplateReport, LogdFile, MatcherSet, Progress as ScanProgress, Query,
-    TatFile,
+    fuzzy_score, mine_log_templates, read_template_hits, Encoding, FieldCatalog, FileSource,
+    FilterScope, FilterSpec, HighlightMode, LogTemplateReport, LogdFile, MatcherSet,
+    Progress as ScanProgress, Query, TatFile, TemplateHit, TemplateHitCursor,
+    TEMPLATE_HIT_PAGE_SIZE,
 };
 
 use crate::i18n::{text, Key, Language};
@@ -71,6 +72,38 @@ struct TemplateJob {
     encoding: Encoding,
     filters: Vec<FilterSpec>,
     state: TemplateState,
+    inspection: Option<TemplateInspection>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TemplateHitView {
+    pub template: usize,
+    pub first: u64,
+    pub selected: usize,
+    pub hits: Arc<Vec<TemplateHit>>,
+    pub loading: bool,
+    pub failed: bool,
+}
+
+struct TemplateInspection {
+    view: TemplateHitView,
+    pending: Option<Arc<ScanProgress>>,
+}
+
+impl Drop for TemplateInspection {
+    fn drop(&mut self) {
+        if let Some(progress) = &self.pending {
+            progress.cancel();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TemplateHitRequest {
+    cursor: TemplateHitCursor,
+    first: u64,
+    backward: bool,
+    select_last: bool,
 }
 
 impl TemplateJob {
@@ -395,6 +428,7 @@ pub struct LogdApp {
     editing_filter: Option<usize>,
     filter_editor_open: bool,
     show_filter_match_position: bool,
+    filter_group_order: Vec<String>,
     dock_area: Entity<DockArea>,
     tab_scroll: ScrollHandle,
     filter_panel: Entity<FilterPanel>,
@@ -665,6 +699,7 @@ impl LogdApp {
             editing_filter: None,
             filter_editor_open: false,
             show_filter_match_position: true,
+            filter_group_order: crate::settings::load_filter_group_order(),
             dock_area,
             tab_scroll: ScrollHandle::new(),
             filter_panel,
@@ -1916,22 +1951,29 @@ impl LogdApp {
         after: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(order) = reordered_group_indices(&self.filters, from, target, after) else {
+        let groups = preview_filter_groups(&self.filters, &self.filter_group_order, None);
+        let Some(visible) = reordered_group_names(&groups, from, target, after) else {
             return;
         };
-        let selected = self
-            .selected_filter
-            .and_then(|index| order.iter().position(|old| *old == index));
-        let editing = self
-            .editing_filter
-            .and_then(|index| order.iter().position(|old| *old == index));
-        self.filters = order
-            .iter()
-            .map(|index| self.filters[*index].clone())
-            .collect();
-        self.selected_filter = selected;
-        self.editing_filter = editing;
-        self.filters_changed(cx);
+        // Only alter the presentation. Filter indices also decide overlapping highlight priority.
+        let mut order = self.filter_group_order.clone();
+        for (name, _) in &groups {
+            if !order.contains(name) {
+                order.push(name.clone());
+            }
+        }
+        let mut replacements = visible.iter();
+        for name in &mut order {
+            if visible.contains(name) {
+                *name = replacements
+                    .next()
+                    .expect("one replacement per visible group")
+                    .clone();
+            }
+        }
+        _ = crate::settings::save_filter_group_order(&order);
+        self.filter_group_order = order;
+        cx.notify();
     }
 
     fn jump_filter_match(&mut self, index: usize, forward: bool, cx: &mut Context<Self>) {
@@ -2608,6 +2650,7 @@ impl LogdApp {
             encoding,
             filters: filters.clone(),
             state: TemplateState::Running(progress.clone()),
+            inspection: None,
         });
         self.notify_log_templates(cx);
 
@@ -2689,6 +2732,283 @@ impl LogdApp {
                 self.notify_log_templates(cx);
             }
         }
+    }
+
+    fn active_template_job(
+        &mut self,
+        identity: (EntityId, u64),
+        cx: &App,
+    ) -> Option<&mut TemplateJob> {
+        let tab = self.tabs.get_mut(self.active)?;
+        let job = tab.templates.as_mut()?;
+        (tab.view.entity_id() == identity.0
+            && job.generation == identity.1
+            && job.current_for(tab.view.read(cx)))
+        .then_some(job)
+    }
+
+    pub(crate) fn template_hit_view(&self, cx: &App) -> Option<TemplateHitView> {
+        let tab = self.tabs.get(self.active)?;
+        let job = tab.templates.as_ref()?;
+        job.current_for(tab.view.read(cx)).then_some(())?;
+        Some(job.inspection.as_ref()?.view.clone())
+    }
+
+    pub(crate) fn open_template_hits(
+        &mut self,
+        identity: (EntityId, u64),
+        row: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.active_template_job(identity, cx) else {
+            return;
+        };
+        let TemplateState::Done(report) = &job.state else {
+            return;
+        };
+        let Some(template) = report.templates.get(row) else {
+            return;
+        };
+        let cursor = template.first_cursor();
+        job.inspection = Some(TemplateInspection {
+            view: TemplateHitView {
+                template: row,
+                first: 0,
+                selected: 0,
+                hits: Arc::default(),
+                loading: false,
+                failed: false,
+            },
+            pending: None,
+        });
+        self.load_template_hits(
+            identity,
+            TemplateHitRequest {
+                cursor,
+                first: 0,
+                backward: false,
+                select_last: false,
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn close_template_hits(
+        &mut self,
+        identity: (EntityId, u64),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(job) = self.active_template_job(identity, cx) {
+            job.inspection = None;
+            self.notify_log_templates(cx);
+        }
+    }
+
+    pub(crate) fn cancel_template_hits(
+        &mut self,
+        identity: (EntityId, u64),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.active_template_job(identity, cx) else {
+            return;
+        };
+        let Some(inspection) = &mut job.inspection else {
+            return;
+        };
+        if let Some(progress) = inspection.pending.take() {
+            progress.cancel();
+            inspection.view.loading = false;
+        }
+        if inspection.view.hits.is_empty() {
+            job.inspection = None;
+        }
+        self.notify_log_templates(cx);
+    }
+
+    pub(crate) fn select_template_hit(
+        &mut self,
+        identity: (EntityId, u64),
+        ordinal: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.active_template_job(identity, cx) else {
+            return;
+        };
+        let Some(inspection) = &mut job.inspection else {
+            return;
+        };
+        let page = &mut inspection.view;
+        if page.loading {
+            return;
+        }
+        let Some(index) = ordinal
+            .checked_sub(page.first)
+            .and_then(|i| usize::try_from(i).ok())
+        else {
+            return;
+        };
+        let Some(hit) = page.hits.get(index) else {
+            return;
+        };
+        let line = hit.line;
+        page.selected = index;
+        self.goto_template_sample(identity.0, identity.1, line, cx);
+        self.notify_log_templates(cx);
+    }
+
+    pub(crate) fn step_template_hit(
+        &mut self,
+        identity: (EntityId, u64),
+        backwards: bool,
+        by_page: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.active_template_job(identity, cx) else {
+            return;
+        };
+        let TemplateState::Done(report) = &job.state else {
+            return;
+        };
+        let Some(inspection) = &job.inspection else {
+            return;
+        };
+        let page = &inspection.view;
+        if page.loading || page.hits.is_empty() {
+            return;
+        }
+        let ordinal = page.first + page.selected as u64;
+        let next = if backwards {
+            ordinal.checked_sub(1)
+        } else {
+            Some(ordinal + 1)
+        };
+        let end = page.first + page.hits.len() as u64;
+        if !by_page {
+            if let Some(next) = next.filter(|&next| (page.first..end).contains(&next)) {
+                self.select_template_hit(identity, next, cx);
+                return;
+            }
+        }
+        let request = if backwards && page.first > 0 {
+            TemplateHitRequest {
+                cursor: page.hits[0].before,
+                first: page.first.saturating_sub(TEMPLATE_HIT_PAGE_SIZE as u64),
+                backward: true,
+                select_last: !by_page,
+            }
+        } else if !backwards && end < report.templates[page.template].count {
+            TemplateHitRequest {
+                cursor: page.hits.last().unwrap().after,
+                first: end,
+                backward: false,
+                select_last: false,
+            }
+        } else {
+            return;
+        };
+        self.load_template_hits(identity, request, cx);
+    }
+
+    fn load_template_hits(
+        &mut self,
+        identity: (EntityId, u64),
+        request: TemplateHitRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.active_template_job(identity, cx) else {
+            return;
+        };
+        let TemplateState::Done(report) = &job.state else {
+            return;
+        };
+        let Some(inspection) = &mut job.inspection else {
+            return;
+        };
+        if inspection.pending.is_some() {
+            return;
+        }
+        let report = report.clone();
+        let row = inspection.view.template;
+        let source = job.source.clone();
+        let filters = job.filters.clone();
+        let encoding = job.encoding;
+        let progress = Arc::new(ScanProgress::default());
+        inspection.view.loading = true;
+        inspection.view.failed = false;
+        inspection.pending = Some(progress.clone());
+        self.notify_log_templates(cx);
+
+        let worker_progress = progress.clone();
+        let worker = cx.background_executor().spawn(async move {
+            let matcher = MatcherSet::new(filters, encoding).ok()?;
+            let template = &report.templates[row];
+            let hits = read_template_hits(
+                &source,
+                encoding,
+                &matcher,
+                template,
+                request.cursor,
+                request.backward,
+                &worker_progress,
+            )?;
+            let expected = (template.count - request.first).min(TEMPLATE_HIT_PAGE_SIZE as u64);
+            (hits.len() as u64 == expected && !hits.is_empty()).then_some(hits)
+        });
+        cx.spawn(async move |this, cx| {
+            let hits = worker.await;
+            _ = this.update(cx, |this, cx| {
+                let Some(tab) = this
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.view.entity_id() == identity.0)
+                else {
+                    return;
+                };
+                let Some(job) = &mut tab.templates else {
+                    return;
+                };
+                if job.generation != identity.1 || !job.current_for(tab.view.read(cx)) {
+                    return;
+                }
+                let Some(inspection) = &mut job.inspection else {
+                    return;
+                };
+                if !inspection
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &progress))
+                {
+                    return;
+                }
+                inspection.pending = None;
+                let page = &mut inspection.view;
+                page.loading = false;
+                let target = if let Some(hits) = hits {
+                    page.first = request.first;
+                    page.selected = if request.select_last {
+                        hits.len() - 1
+                    } else {
+                        0
+                    };
+                    let line = hits[page.selected].line;
+                    page.hits = Arc::new(hits);
+                    Some(line)
+                } else {
+                    page.failed = true;
+                    None
+                };
+                if this
+                    .active_view()
+                    .is_some_and(|view| view.entity_id() == identity.0)
+                {
+                    if let Some(line) = target {
+                        this.goto_template_sample(identity.0, identity.1, line, cx);
+                    }
+                    this.notify_log_templates(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn template_sample_view(
@@ -3995,6 +4315,12 @@ impl LogdApp {
             )
         };
 
+        let groups = preview_filter_groups(
+            &filters,
+            &app.read(cx).filter_group_order,
+            drag_preview.as_ref(),
+        );
+        let can_reorder_groups = groups.len() > 1;
         let cancel_app = app.clone();
         let reset_fore_app = app.clone();
         let reset_back_app = app.clone();
@@ -4276,15 +4602,10 @@ impl LogdApp {
                         let from = event.drag(cx).name.clone();
                         let position = event.event.position;
                         move_group_panel.update(cx, |panel, cx| {
-                            let preview = if event.bounds.contains(&position) {
-                                panel.group_bounds.iter().find(|(_, bounds)| bounds.contains(&position))
-                                    .and_then(|(target, bounds)| {
-                                        if *target == from { panel.drag_preview.clone() }
-                                        else { Some(FilterDragPreview::Group { from: from.clone(), target: target.clone(), after: position.y >= bounds.center().y }) }
-                                    })
-                                    .or_else(|| panel.group_bounds.last().filter(|(_, bounds)| position.y >= bounds.bottom())
-                                        .map(|(target, _)| FilterDragPreview::Group { from, target: target.clone(), after: true }))
-                            } else { None };
+                            let preview = event.bounds.contains(&position)
+                                .then(|| filter_group_drop_target(&panel.group_bounds, &from, position.y))
+                                .flatten()
+                                .map(|(target, after)| FilterDragPreview::Group { from, target: target.to_owned(), after });
                             panel.set_drag_preview(preview, cx);
                         }).ok();
                     })
@@ -4300,23 +4621,23 @@ impl LogdApp {
                             }
                         }
                     })
-                    .on_drop(move |dragged: &DraggedFilterGroup, _, cx| {
-                        let preview = drop_group_panel.update(cx, |panel, cx| {
-                            let preview = panel.drag_preview.take();
-                            cx.notify();
-                            preview
+                    .on_drop(move |dragged: &DraggedFilterGroup, window, cx| {
+                        let y = window.mouse_position().y;
+                        let target = drop_group_panel.update(cx, |panel, cx| {
+                            let target = filter_group_drop_target(&panel.group_bounds, &dragged.name, y)
+                                .map(|(target, after)| (target.to_owned(), after));
+                            panel.set_drag_preview(None, cx);
+                            target
                         }).ok().flatten();
-                        if let Some(FilterDragPreview::Group { from, target, after }) = preview {
-                            if from == dragged.name {
-                                drop_group_app.update(cx, |app, cx| app.reorder_filter_group(&from, &target, after, cx));
-                            }
+                        if let Some((target, after)) = target {
+                            drop_group_app.update(cx, |app, cx| app.reorder_filter_group(&dragged.name, &target, after, cx));
                         }
                     })
                     .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
                         cancel_filter_panel.update(cx, |panel, cx| panel.set_drag_preview(None, cx)).ok();
                     })
-                    .children(preview_filter_groups(&filters, drag_preview.as_ref()).into_iter().enumerate().map(
-                        |(group_index, (group_name, indices))| {
+                    .children(groups.into_iter().map(
+                        |(group_name, indices)| {
                             let collapsed = collapsed_groups.contains(&group_name);
                             let label = if group_name.is_empty() {
                                 text(Key::Ungrouped, lang).to_string()
@@ -4327,29 +4648,41 @@ impl LogdApp {
                             let bounds_group = group_name.clone();
                             let group_drag = DraggedFilterGroup {
                                 name: group_name.clone(),
+                                label: label.clone().into(),
                             };
                             let toggle_panel = filter_panel.clone();
                             let bounds_panel = filter_panel.clone();
                             let row_panel = filter_panel.clone();
                             let preview_filter = matches!(&drag_preview, Some(FilterDragPreview::Filter { from, .. }) if indices.contains(from));
                             let preview_group = matches!(&drag_preview, Some(FilterDragPreview::Group { from, .. }) if from == &group_name);
+                            let insertion = match &drag_preview {
+                                Some(FilterDragPreview::Group { target, after, .. }) if target == &group_name => Some(*after),
+                                _ => None,
+                            };
                             v_flex()
                                 .w_full()
+                                .relative()
                                 .on_prepaint(move |bounds, _, cx| {
                                     bounds_panel.update(cx, |panel, _| panel.group_bounds.push((bounds_group.clone(), bounds))).ok();
                                 })
                                 .child(
                                     h_flex()
-                                        .id(("filter-group", group_index))
+                                        .id(SharedString::from(format!("filter-group:{group_name}")))
+                                        .role(Role::Button)
+                                        .aria_label(label.clone())
                                         .w_full()
                                         .h(px(30.))
                                         .px_2()
                                         .gap_1()
                                         .items_center()
                                         .cursor_pointer()
+                                        .when(can_reorder_groups, |header| header.cursor_grab())
                                         .border_b_1()
                                         .border_color(palette.border)
                                         .when(preview_group, |header| header.bg(palette.selection))
+                                        .when(can_reorder_groups, |header| {
+                                            header.child(control_tooltip("filter-group-grip", text(Key::DragFilterGroup, lang), filter_group_grip(palette.muted)))
+                                        })
                                         .child(
                                             Icon::new(if collapsed {
                                                 IconName::ChevronRight
@@ -4373,8 +4706,8 @@ impl LogdApp {
                                                 })
                                                 .ok();
                                         })
-                                        .on_drag(group_drag, move |dragged, _, _, cx| {
-                                            cx.new(|_| dragged.clone())
+                                        .when(can_reorder_groups, |header| {
+                                            header.on_drag(group_drag, move |dragged, _, _, cx| cx.new(|_| dragged.clone()))
                                         }),
                                 )
                                 .when(!collapsed, |section| {
@@ -4408,6 +4741,12 @@ impl LogdApp {
                                                 )
                                             })),
                                     )
+                                })
+                                .when_some(insertion, |section, after| {
+                                    section.child(div().absolute().left_0().right_0().h(px(2.))
+                                        .bg(palette.tab_active_indicator)
+                                        .when(after, |line| line.bottom_0())
+                                        .when(!after, |line| line.top_0()))
                                 })
                         },
                     ))
@@ -4880,12 +5219,56 @@ impl Render for DraggedFilter {
 #[derive(Clone)]
 struct DraggedFilterGroup {
     name: String,
+    label: SharedString,
 }
 
 impl Render for DraggedFilterGroup {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = theme::palette(cx);
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(30.))
+            .max_w(px(240.))
+            .rounded_md()
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.background)
+            .text_color(palette.foreground)
+            .text_size(px(12.))
+            .child(filter_group_grip(palette.muted))
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(self.label.clone()),
+            )
     }
+}
+
+fn filter_group_grip(color: Hsla) -> impl IntoElement {
+    h_flex().gap(px(2.)).children((0..2).map(move |_| {
+        v_flex()
+            .gap(px(2.))
+            .children((0..3).map(move |_| div().size(px(2.)).rounded_full().bg(color)))
+    }))
+}
+
+fn filter_group_drop_target<'a>(
+    groups: &'a [(String, Bounds<Pixels>)],
+    from: &str,
+    y: Pixels,
+) -> Option<(&'a str, bool)> {
+    // The sections keep their committed positions during group drag. Moving them
+    // under the pointer would switch hit boxes mid-gesture and make the order jitter.
+    let (target, after) = groups
+        .iter()
+        .find(|(_, bounds)| y < bounds.bottom())
+        .map(|(name, bounds)| (name.as_str(), y >= bounds.center().y))
+        .or_else(|| groups.last().map(|(name, _)| (name.as_str(), true)))?;
+    (target != from).then_some((target, after))
 }
 
 fn filter_groups(filters: &[FilterSpec]) -> Vec<(String, Vec<usize>)> {
@@ -4903,31 +5286,27 @@ fn filter_groups(filters: &[FilterSpec]) -> Vec<(String, Vec<usize>)> {
 
 fn preview_filter_groups(
     filters: &[FilterSpec],
+    display_order: &[String],
     preview: Option<&FilterDragPreview>,
 ) -> Vec<(String, Vec<usize>)> {
-    match preview {
-        Some(FilterDragPreview::Group {
-            from,
-            target,
-            after,
-        }) => {
-            let Some(order) = reordered_group_indices(filters, from, target, *after) else {
-                return filter_groups(filters);
-            };
-            groups_in_order(filters, order, None)
-        }
+    let mut groups = match preview {
         Some(FilterDragPreview::Filter {
             from,
             before,
             group,
-        }) => {
-            let Some(order) = reordered_filter_indices(filters, *from, *before, group) else {
-                return filter_groups(filters);
-            };
-            groups_in_order(filters, order, Some((*from, group)))
-        }
-        None => filter_groups(filters),
-    }
+        }) => reordered_filter_indices(filters, *from, *before, group).map_or_else(
+            || filter_groups(filters),
+            |order| groups_in_order(filters, order, Some((*from, group))),
+        ),
+        _ => filter_groups(filters),
+    };
+    let rank: std::collections::HashMap<_, _> = display_order
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index))
+        .collect();
+    groups.sort_by_key(|(name, _)| rank.get(name.as_str()).copied().unwrap_or(usize::MAX));
+    groups
 }
 
 fn groups_in_order(
@@ -5006,26 +5385,24 @@ fn next_filter_in_group(filters: &[FilterSpec], target: usize, from: usize) -> O
         .map(|(index, _)| index)
 }
 
-fn reordered_group_indices(
-    filters: &[FilterSpec],
+fn reordered_group_names(
+    groups: &[(String, Vec<usize>)],
     from: &str,
     target: &str,
     after: bool,
-) -> Option<Vec<usize>> {
+) -> Option<Vec<String>> {
     if from == target {
         return None;
     }
-    let mut groups = filter_groups(filters);
-    let from_index = groups.iter().position(|(name, _)| name == from)?;
-    let moved = groups.remove(from_index);
-    let target_index = groups.iter().position(|(name, _)| name == target)?;
-    groups.insert(target_index + usize::from(after), moved);
-    Some(
-        groups
-            .into_iter()
-            .flat_map(|(_, indices)| indices)
-            .collect(),
-    )
+    let mut names: Vec<_> = groups.iter().map(|(name, _)| name.clone()).collect();
+    let from_index = names.iter().position(|name| name == from)?;
+    let moved = names.remove(from_index);
+    let insert = names.iter().position(|name| name == target)? + usize::from(after);
+    if insert == from_index {
+        return None;
+    }
+    names.insert(insert, moved);
+    Some(names)
 }
 
 fn render_filter_row(
@@ -5720,9 +6097,10 @@ mod tests {
     use crate::ui::dock::FilterDragPreview;
 
     use super::{
-        adjacent_search_match, filter_groups, group, next_filter_in_group, parse_search_expression,
-        preview_filter_groups, reordered_filter_indices, reordered_group_indices,
-        search_tree_file_row_count, SearchExpression,
+        adjacent_search_match, filter_group_drop_target, filter_groups, group,
+        next_filter_in_group, parse_search_expression, preview_filter_groups,
+        reordered_filter_indices, reordered_group_names, search_tree_file_row_count,
+        SearchExpression,
     };
 
     #[test]
@@ -5754,21 +6132,33 @@ mod tests {
     }
 
     #[test]
-    fn group_reorder_moves_whole_group_and_preserves_item_order() {
+    fn group_reorder_moves_only_display_order_and_keeps_each_group_intact() {
         let filters = ["Camera", "Audio", "Camera", "Network", "Audio"].map(|group| FilterSpec {
             group: group.into(),
             ..Default::default()
         });
+        let groups = filter_groups(&filters);
+        let order = reordered_group_names(&groups, "Camera", "Network", true).unwrap();
+        assert_eq!(order, ["Audio", "Network", "Camera"]);
         assert_eq!(
-            reordered_group_indices(&filters, "Camera", "Network", true),
-            Some(vec![1, 4, 3, 0, 2])
+            preview_filter_groups(&filters, &order, None),
+            vec![
+                ("Audio".into(), vec![1, 4]),
+                ("Network".into(), vec![3]),
+                ("Camera".into(), vec![0, 2])
+            ]
         );
         assert_eq!(
-            reordered_group_indices(&filters, "Camera", "Network", false),
-            Some(vec![1, 4, 0, 2, 3])
+            reordered_group_names(&groups, "Camera", "Network", false).unwrap(),
+            ["Audio", "Camera", "Network"]
+        );
+        assert_eq!(reordered_group_names(&groups, "Audio", "Audio", true), None);
+        assert_eq!(
+            reordered_group_names(&groups, "Audio", "Camera", true),
+            None
         );
         assert_eq!(
-            reordered_group_indices(&filters, "Audio", "Audio", true),
+            reordered_group_names(&groups, "Camera", "Missing", true),
             None
         );
     }
@@ -5823,14 +6213,18 @@ mod tests {
             group: "Audio".into(),
         };
         assert_eq!(
-            preview_filter_groups(&filters, Some(&preview)),
+            preview_filter_groups(&filters, &[], Some(&preview)),
             vec![("Camera".into(), vec![1]), ("Audio".into(), vec![0, 2])]
         );
         assert_eq!(filters[0].group, "Camera");
+        assert_eq!(
+            preview_filter_groups(&filters, &["Audio".into(), "Camera".into()], Some(&preview)),
+            vec![("Audio".into(), vec![0, 2]), ("Camera".into(), vec![1])]
+        );
     }
 
     #[test]
-    fn group_drag_preview_shifts_whole_group() {
+    fn group_hover_keeps_layout_stable_until_drop() {
         let filters = ["Camera", "Audio", "Camera", "Network"].map(|group| FilterSpec {
             group: group.into(),
             ..Default::default()
@@ -5841,12 +6235,36 @@ mod tests {
             after: true,
         };
         assert_eq!(
-            preview_filter_groups(&filters, Some(&preview)),
+            preview_filter_groups(&filters, &[], Some(&preview)),
             vec![
+                ("Camera".into(), vec![0, 2]),
                 ("Audio".into(), vec![1]),
                 ("Network".into(), vec![3]),
-                ("Camera".into(), vec![0, 2]),
             ]
+        );
+    }
+
+    #[test]
+    fn group_drop_uses_both_halves_supports_list_end_and_ignores_source() {
+        use gpui::{point, px, size, Bounds};
+        let bounds = |top, height| Bounds::new(point(px(0.), px(top)), size(px(220.), px(height)));
+        let groups = [
+            ("Camera".into(), bounds(10., 90.)),
+            ("Audio".into(), bounds(100., 30.)),
+            (String::new(), bounds(130., 30.)),
+        ];
+        assert_eq!(
+            filter_group_drop_target(&groups, "Audio", px(30.)),
+            Some(("Camera", false))
+        );
+        assert_eq!(
+            filter_group_drop_target(&groups, "Audio", px(80.)),
+            Some(("Camera", true))
+        );
+        assert_eq!(filter_group_drop_target(&groups, "Audio", px(101.)), None);
+        assert_eq!(
+            filter_group_drop_target(&groups, "Camera", px(180.)),
+            Some(("", true))
         );
     }
 

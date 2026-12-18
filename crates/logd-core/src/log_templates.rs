@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use memchr::memchr;
+use memchr::{memchr, memrchr};
 
 use crate::{logline, Encoding, FileSource, MatcherSet, Progress};
 
@@ -10,6 +10,8 @@ const WILD: &str = "<*>";
 const SCAN_CHUNK: usize = 64 * 1024;
 const MAX_CANDIDATES: usize = 4096;
 const MAX_LINE_BYTES: usize = 16 * 1024;
+const MAX_PREVIEW_BYTES: usize = 1024;
+pub const TEMPLATE_HIT_PAGE_SIZE: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LogTemplate {
@@ -20,6 +22,30 @@ pub struct LogTemplate {
     pub first_line: u64,
     pub last_line: u64,
     pub samples: Vec<u64>,
+    first_cursor: TemplateHitCursor,
+}
+
+impl LogTemplate {
+    pub fn first_cursor(&self) -> TemplateHitCursor {
+        self.first_cursor
+    }
+}
+
+/// Boundary of a physical line in the report's source snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TemplateHitCursor {
+    line: u64,
+    byte: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TemplateHit {
+    pub line: u64,
+    pub preview: String,
+    /// Start of this line; a backward scan starts just before it.
+    pub before: TemplateHitCursor,
+    /// Start of the following line; a forward scan includes it.
+    pub after: TemplateHitCursor,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -37,12 +63,16 @@ pub struct LogTemplateReport {
 struct Hits {
     count: u64,
     samples: [u64; 3],
+    first_cursor: TemplateHitCursor,
 }
 
 impl Hits {
-    fn record(&mut self, line: u64) {
+    fn record(&mut self, cursor: TemplateHitCursor) {
+        if self.count == 0 {
+            self.first_cursor = cursor;
+        }
         let slot = self.count.min(2) as usize;
-        self.samples[slot] = line;
+        self.samples[slot] = cursor.line;
         self.count += 1;
     }
 
@@ -59,6 +89,7 @@ impl Hits {
             first_line: samples[0],
             last_line: *samples.last()?,
             samples: samples.to_vec(),
+            first_cursor: self.first_cursor,
         })
     }
 }
@@ -261,6 +292,143 @@ fn signature(raw: &[u8], encoding: Encoding, clipped: bool, out: &mut String) ->
     true
 }
 
+fn line_signature(raw: &[u8], encoding: Encoding, matcher: &MatcherSet, key: &mut String) -> bool {
+    if raw.is_empty() || (!matcher.is_noop() && !matcher.is_visible(raw)) {
+        return false;
+    }
+    let clipped = raw.len() > MAX_LINE_BYTES;
+    signature(
+        &raw[..raw.len().min(MAX_LINE_BYTES)],
+        encoding,
+        clipped,
+        key,
+    )
+}
+
+fn forward_line(data: &[u8], start: usize, progress: &Progress) -> Option<(usize, usize)> {
+    let mut cursor = start;
+    while cursor < data.len() && !progress.is_cancelled() {
+        let until = (cursor + SCAN_CHUNK).min(data.len());
+        if let Some(relative) = memchr(b'\n', &data[cursor..until]) {
+            let end = cursor + relative;
+            return Some((end, end + 1));
+        }
+        cursor = until;
+        if cursor == data.len() {
+            return Some((cursor, cursor));
+        }
+    }
+    None
+}
+
+fn backward_line(
+    data: &[u8],
+    bom: usize,
+    boundary: usize,
+    progress: &Progress,
+) -> Option<(usize, usize)> {
+    if boundary <= bom || boundary > data.len() {
+        return None;
+    }
+    let end = boundary - usize::from(data[boundary - 1] == b'\n');
+    let mut cursor = end;
+    while cursor > bom && !progress.is_cancelled() {
+        let lower = cursor.saturating_sub(SCAN_CHUNK).max(bom);
+        if let Some(relative) = memrchr(b'\n', &data[lower..cursor]) {
+            return Some((lower + relative + 1, end));
+        }
+        cursor = lower;
+    }
+    (cursor == bom).then_some((bom, end))
+}
+
+/// Read one page of exact hits, reusing the mining rules and the same effective filters.
+/// No index or retained list of all hit positions is needed for forward/backward paging.
+pub fn read_template_hits(
+    source: &FileSource,
+    encoding: Encoding,
+    matcher: &MatcherSet,
+    template: &LogTemplate,
+    cursor: TemplateHitCursor,
+    backward: bool,
+    progress: &Progress,
+) -> Option<Vec<TemplateHit>> {
+    read_hits(
+        source.data(),
+        source.bom_len(),
+        encoding,
+        matcher,
+        template,
+        cursor,
+        backward,
+        progress,
+    )
+}
+
+fn read_hits(
+    data: &[u8],
+    bom: usize,
+    encoding: Encoding,
+    matcher: &MatcherSet,
+    template: &LogTemplate,
+    mut cursor: TemplateHitCursor,
+    backward: bool,
+    progress: &Progress,
+) -> Option<Vec<TemplateHit>> {
+    let mut key = String::new();
+    let mut hits = Vec::with_capacity(TEMPLATE_HIT_PAGE_SIZE);
+    while !progress.is_cancelled() && hits.len() < TEMPLATE_HIT_PAGE_SIZE {
+        let (line, start, end, next) = if backward {
+            let Some(line) = cursor.line.checked_sub(1) else {
+                break;
+            };
+            if line < template.first_line {
+                break;
+            }
+            let (start, end) = backward_line(data, bom, cursor.byte, progress)?;
+            (line, start, end, cursor.byte)
+        } else {
+            if cursor.line > template.last_line || cursor.byte >= data.len() {
+                break;
+            }
+            let (end, next) = forward_line(data, cursor.byte, progress)?;
+            (cursor.line, cursor.byte, end, next)
+        };
+        let before = TemplateHitCursor { line, byte: start };
+        let after = TemplateHitCursor {
+            line: line + 1,
+            byte: next,
+        };
+        cursor = if backward { before } else { after };
+        let raw = &data[start..end];
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line_signature(raw, encoding, matcher, &mut key)
+            && key.split_once('\0')
+                == Some((
+                    template.tag.as_deref().unwrap_or_default(),
+                    template.template.as_str(),
+                ))
+        {
+            let mut preview = encoding
+                .decode_bytes(&raw[..raw.len().min(MAX_PREVIEW_BYTES)])
+                .into_owned();
+            if raw.len() > MAX_PREVIEW_BYTES {
+                preview.push_str(" …");
+            }
+            hits.push(TemplateHit {
+                line,
+                preview,
+                before,
+                after,
+            });
+        }
+    }
+    if backward {
+        hits.reverse();
+    }
+    (!progress.is_cancelled()).then_some(hits)
+}
+
 #[derive(Default)]
 struct Coverage {
     lines: u64,
@@ -276,7 +444,7 @@ fn scan(
     encoding: Encoding,
     matcher: &MatcherSet,
     progress: &Progress,
-    mut visit: impl FnMut(&str, u64),
+    mut visit: impl FnMut(&str, TemplateHitCursor),
 ) -> Option<Coverage> {
     let mut coverage = Coverage::default();
     let mut cursor = bom.min(data.len());
@@ -287,21 +455,8 @@ fn scan(
             return None;
         }
         let start = cursor;
-        let end = loop {
-            let until = (cursor + SCAN_CHUNK).min(data.len());
-            if let Some(relative) = memchr(b'\n', &data[cursor..until]) {
-                let end = cursor + relative;
-                cursor = end + 1;
-                break end;
-            }
-            cursor = until;
-            if progress.is_cancelled() {
-                return None;
-            }
-            if cursor == data.len() {
-                break cursor;
-            }
-        };
+        let (end, next) = forward_line(data, start, progress)?;
+        cursor = next;
         pending += cursor - start;
         if pending >= SCAN_CHUNK {
             progress.add(pending as u64);
@@ -311,15 +466,16 @@ fn scan(
         coverage.lines += 1;
         let raw = &data[start..end];
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-        if raw.is_empty() || (!matcher.is_noop() && !matcher.is_visible(raw)) {
-            continue;
-        }
-        let clipped = raw.len() > MAX_LINE_BYTES;
-        let prefix = &raw[..raw.len().min(MAX_LINE_BYTES)];
-        if signature(prefix, encoding, clipped, &mut key) {
+        if line_signature(raw, encoding, matcher, &mut key) {
             coverage.analyzed += 1;
-            coverage.truncated += u64::from(clipped);
-            visit(&key, row);
+            coverage.truncated += u64::from(raw.len() > MAX_LINE_BYTES);
+            visit(
+                &key,
+                TemplateHitCursor {
+                    line: row,
+                    byte: start,
+                },
+            );
         }
     }
     progress.add(pending as u64);
@@ -522,6 +678,129 @@ mod tests {
         let result = run(AE, MAX_CANDIDATES, filters);
         assert_eq!((result.scanned_lines, result.analyzed_lines), (9, 5));
         assert_eq!(result.templates[0].samples, [0, 1]);
+    }
+
+    #[test]
+    fn hit_pages_preserve_scope_tag_and_physical_rows_in_both_directions() {
+        let mut input = String::from("\u{feff}");
+        let mut expected = Vec::new();
+        let mut line = 0;
+        for i in 0..131 {
+            expected.push(line);
+            input.push_str(&format!(
+                "M5C6DFE 12-17 18:46:56.829 958 2616 D MI-SF : frame={i} value={i}.5"
+            ));
+            line += 1;
+            if i < 130 {
+                input.push_str(
+                    "\r\nM5C6DFE 12-17 18:46:56.829 958 2616 D OtherTag : frame=10 value=1.5\r\n",
+                );
+                input.push_str(
+                    "M5C6DFE 12-17 18:46:56.829 9999 2616 D MI-SF : frame=10 value=1.5\r\n",
+                );
+                input.push_str("\r\n");
+                line += 3;
+                if i == 63 {
+                    input.push_str(&"x".repeat(SCAN_CHUNK + 10));
+                    input.push('\n');
+                    line += 1;
+                }
+            }
+        }
+        let data = input.as_bytes();
+        let filters = vec![FilterSpec {
+            text: "9999".into(),
+            enabled: true,
+            excluding: true,
+            ..Default::default()
+        }];
+        let matcher = MatcherSet::new(filters, Encoding::Utf8).unwrap();
+        let report = mine(
+            data,
+            3,
+            Encoding::Utf8,
+            &matcher,
+            &Progress::default(),
+            MAX_CANDIDATES,
+        )
+        .unwrap();
+        let template = report
+            .templates
+            .iter()
+            .find(|row| row.tag.as_deref() == Some("MI-SF"))
+            .unwrap();
+        assert_eq!(template.count, 131);
+        let page = |cursor, backward| {
+            read_hits(
+                data,
+                3,
+                Encoding::Utf8,
+                &matcher,
+                template,
+                cursor,
+                backward,
+                &Progress::default(),
+            )
+            .unwrap()
+        };
+        let first = page(template.first_cursor(), false);
+        let second = page(first.last().unwrap().after, false);
+        let last = page(second.last().unwrap().after, false);
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert_eq!(last.len(), 3);
+        assert_eq!(
+            first
+                .iter()
+                .chain(&second)
+                .chain(&last)
+                .map(|hit| hit.line)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(first[0].preview.starts_with("M5C6DFE"));
+        assert!(last[2].preview.ends_with("frame=130 value=130.5"));
+        assert_eq!(page(last[0].before, true), second);
+        assert_eq!(page(second[0].before, true), first);
+        assert!(page(first[0].before, true).is_empty());
+        assert!(page(last[2].after, false).is_empty());
+    }
+
+    #[test]
+    fn hit_previews_are_bounded_and_reads_can_be_cancelled() {
+        let long = "x".repeat(MAX_LINE_BYTES + 1);
+        let input = format!("frame=1 {long}\nframe=2 {long}");
+        let report = run(input.as_bytes(), MAX_CANDIDATES, vec![]);
+        let template = &report.templates[0];
+        let matcher = MatcherSet::empty();
+        let progress = Progress::default();
+        let page = read_hits(
+            input.as_bytes(),
+            0,
+            Encoding::Utf8,
+            &matcher,
+            template,
+            template.first_cursor(),
+            false,
+            &progress,
+        )
+        .unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(page[1].preview.starts_with("frame=2 "));
+        assert!(page[1].preview.ends_with(" …"));
+        assert!(page[1].preview.len() < MAX_PREVIEW_BYTES + 8);
+        progress.cancel();
+        assert!(read_hits(
+            input.as_bytes(),
+            0,
+            Encoding::Utf8,
+            &matcher,
+            template,
+            template.first_cursor(),
+            false,
+            &progress
+        )
+        .is_none());
     }
 
     #[test]
