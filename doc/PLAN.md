@@ -253,10 +253,8 @@ D:\tuning\tools\AE\logd\
 
 | crate | 用途 | 来源 |
 |---|---|---|
-| `gpui` | UI 框架 | zed git HEAD（rev `d7b9b38`） |
-| `gpui_platform` | 平台层（git HEAD 已从 gpui 拆出） | zed git HEAD，`features = ["font-kit"]` |
-| `gpui-component` | 组件库：Input / Button / TitleBar / Root | longbridge git HEAD（rev `f517e74`） |
-| `gpui-component-assets` | 默认图标资源 | longbridge git HEAD |
+| `gpui-kit` `1.0.0` | UI 唯一直接依赖，提供组件和默认图标 | crates.io（Longbridge） |
+| `gpui` / `gpui_platform` `0.3.0` | UI 框架和平台后端 | crates.io（独立仓库 `zed-industries/gpui`），由 Kit 统一解析 |
 | `memmap2` 0.9.11 | 文件映射 | crates.io |
 | `memchr` 2.8.0 | 换行扫描 | crates.io |
 | `aho-corasick` 1.1.4 | 多字面量匹配 | crates.io |
@@ -269,28 +267,13 @@ D:\tuning\tools\AE\logd\
 **不用 `rfd`**：`.tat` 靠拖拽加载、Ctrl+S 保存。离线环境下少一个依赖少一分风险。
 **不用 `twox-hash`**：缓存文件名去重用内联 FNV-1a 就够。
 
-### ⚠️ gh-proxy 镜像的陷阱
-
-`gpui-component` 自己的 manifest 里，zed 的地址写死的是**原始 github**。
-如果我们这边写成 `https://gh-proxy.org/https://github.com/...`，cargo 会按 URL 字符串
-判成两个 source，拉进**两份 gpui**，编出互不兼容的 `WindowOptions` / `Render`：
-
-```
-error[E0308]: mismatched types
-note: there are multiple different versions of crate `gpui` in the dependency graph
-```
-
-所以 **zed 那两条必须用原始 github 地址**；`gpui-component` 自己没人跟它抢，可以走镜像。
-验证：`grep -c 'gh-proxy.*zed-industries' Cargo.lock` 必须是 0。
-
-⚠️ **git 依赖目前没锁 rev**，zed main 分支随时会变。建议钉死：
+### UI 依赖升级
 
 ```toml
-gpui = { git = "https://github.com/zed-industries/zed", rev = "d7b9b38" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "d7b9b38", features = ["font-kit"] }
-gpui-component = { git = "https://gh-proxy.org/https://github.com/longbridge/gpui-component", rev = "f517e74" }
-gpui-component-assets = { git = "https://gh-proxy.org/https://github.com/longbridge/gpui-component", rev = "f517e74" }
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 ```
+
+升级只改根清单这一处。更新锁文件后用 `cargo tree --locked -p logd -i gpui` 检查核心类型同源，再验证 Windows/macOS 的窗口、Dock、输入框和对话框。
 
 **profile 注意**：dev 下 `opt-level = 1` + 依赖 `opt-level = 3`。
 memchr / aho-corasick 不开优化跑 50GB 会慢到没法用。
@@ -345,9 +328,7 @@ gpui 在 Windows 上走 DirectX 后端，需要 MSVC 工具链；首次编译 10
   （不报错、原属性不丢）
 - 再用 logd 读回，`logd_mode` / `logd_bold` 保留
 
-> GPUI 原生没有现成文本输入控件。M4 需要输入框时，优先考虑引入
-> `gpui-component`（longbridge，提供 TextInput / Table / Tabs），
-> 否则手写一个最小单行输入。到 M4 时视情况定，届时同步。
+> 文本输入、表格和标签页使用 `gpui_kit::component` 提供的组件。
 
 ### M5 — 索引缓存 + 编码 + 打磨
 

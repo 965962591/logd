@@ -2,9 +2,17 @@
 
 > 每次继续开发前先读这里，再读 `doc/PLAN.md`。完成一项就更新本文件。
 
-最后更新：2026-12-02
+最后更新：2026-12-18
 
 ## 当前状态
+
+### 2026-12-18 迁移到 GPUI Kit 1.0
+
+- UI 改由 crates.io 的 `gpui-kit 1.0.0` 统一引入核心、平台、组件和图标。`gpui` / `gpui_platform` 锁定为独立上游发布的 `0.3.0`；移除旧 Zed monorepo、Longbridge Git 镜像依赖。
+- 适配 Kit 的异步窗口、Root 对话框、Dock 和滚轮接口；保留自绘标题栏和初始窗口尺寸逻辑。后续只更新根 `Cargo.toml` 的 Kit 版本，重解析锁文件并检查依赖树。
+- GPUI `0.3.0` 的宏使用 `str::trim_prefix`，Rust `1.98.1` / `1.99.0` 报 `E0658`；按上游发布提交固定 Rust `1.100.0`，CI 与本地共用 `rust-toolchain.toml`。
+- Windows x64 依赖树已确认只有一个生效的 GPUI 核心，且保留 `windows-manifest` feature。
+- 验证：Rust `1.100.0` 下 Windows x64 的 `cargo check --offline --locked -p logd --tests` 通过；新锁文件下 `logd-core` 的 231 个单测通过。未运行 Windows GUI 冒烟或其他架构构建。
 
 ### 2026-12-02 无 BOM 的 UTF-16LE 日志搜索
 

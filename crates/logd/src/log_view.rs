@@ -18,11 +18,11 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::input::{Copy, Input, InputEvent, InputState};
-use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_component::scroll::{AutoScroll, Scrollbar, ScrollbarHandle, ScrollbarMode};
-use gpui_component::Sizable as _;
-use gpui_component::{GlobalState, Icon, IconName};
+use gpui_kit::component::input::{Copy, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::scroll::{AutoScroll, Scrollbar, ScrollbarHandle, ScrollbarMode};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{GlobalState, Icon, IconName};
 use logd_core::{
     cache, index::HEAD_BYTES, scan_all_with_query_and_counts_for_filters, scan_query_all,
     CompileOptions, Document, Encoding, FileSource, FilterScanResult, FilterSpec, LineIndex,
@@ -1649,7 +1649,7 @@ impl LogView {
         }
     }
 
-    fn on_scroll(&mut self, ev: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let lh = self.line_height;
         let (mut dx, mut dy) = match ev.delta {
             ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
@@ -2100,7 +2100,7 @@ impl LogView {
                                 )
                             })
                             .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(text(
+                                gpui_kit::component::tooltip::Tooltip::new(text(
                                     Key::ToggleMark,
                                     language,
                                 ))
@@ -2423,7 +2423,7 @@ impl Render for LogView {
                 }
             }))
             .on_key_down(cx.listener(Self::on_key))
-            .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+            .on_scroll(cx.listener(|this, ev, window, cx| {
                 this.on_scroll(ev, window, cx);
                 cx.stop_propagation();
             }))

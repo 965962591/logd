@@ -13,23 +13,23 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::button::{Button, ButtonGroup, ButtonVariants as _};
-use gpui_component::checkbox::Checkbox;
-use gpui_component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
-use gpui_component::combobox::{Combobox, ComboboxEvent, ComboboxState};
-use gpui_component::dialog::DialogFooter;
-use gpui_component::dock::{
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::dock::{
     panel_handle, DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement,
 };
-use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
-use gpui_component::link::Link;
-use gpui_component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
-use gpui_component::progress::Progress;
-use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
-use gpui_component::tab::{Tab as UiTab, TabBar};
-use gpui_component::{
+use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::link::Link;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
+use gpui_kit::component::tab::{Tab as UiTab, TabBar};
+use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName,
-    InteractiveElementExt as _, Root, Selectable as _, Sizable, WindowExt as _,
+    InteractiveElementExt as _, Selectable as _, Sizable, WindowExt as _,
 };
 use logd_core::{
     fuzzy_score, Encoding, FieldCatalog, FilterScope, FilterSpec, HighlightMode, LogdFile, Query,
@@ -2457,12 +2457,12 @@ impl LogdApp {
         let themes = theme::available_themes(cx);
         let light_themes = themes
             .iter()
-            .filter(|(_, mode)| *mode == gpui_component::ThemeMode::Light)
+            .filter(|(_, mode)| *mode == gpui_kit::component::ThemeMode::Light)
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
         let dark_themes = themes
             .into_iter()
-            .filter(|(_, mode)| *mode == gpui_component::ThemeMode::Dark)
+            .filter(|(_, mode)| *mode == gpui_kit::component::ThemeMode::Dark)
             .map(|(name, _)| name)
             .collect::<Vec<_>>();
         let id = match command_group {
@@ -2554,7 +2554,7 @@ impl LogdApp {
                                                     .text_ellipsis_middle()
                                                     .child(label)
                                                     .tooltip(move |window, cx| {
-                                                        gpui_component::tooltip::Tooltip::new(
+                                                        gpui_kit::component::tooltip::Tooltip::new(
                                                             tooltip.clone(),
                                                         )
                                                         .build(window, cx)
@@ -3065,7 +3065,7 @@ impl LogdApp {
             .border_color(palette.border)
             .rounded(px(6.))
             .shadow_md()
-            .on_scroll_wheel(|_, _, cx| {
+            .on_scroll(|_, _, cx| {
                 // This popup is rendered through `deferred`, so it is not
                 // guaranteed to bubble through the title-bar container.
                 cx.stop_propagation();
@@ -3084,7 +3084,7 @@ impl LogdApp {
             // The title-bar search overlay sits above the log view. Stop wheel
             // bubbling at this boundary after the popup's own scroll handler has
             // consumed it, so the log viewport never scrolls underneath.
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(palette.input_background)
             .border_1()
             .border_color(palette.border)
@@ -3135,7 +3135,7 @@ impl LogdApp {
             .text_size(px(12.))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
-            .on_scroll_wheel(move |event, window, cx| {
+            .on_scroll(move |event, window, cx| {
                 if !event.modifiers.shift {
                     return;
                 }
@@ -4292,7 +4292,6 @@ impl LogdApp {
 
 impl Render for LogdApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dialog_layer = Root::render_dialog_layer(window, cx);
         let palette = theme::palette(cx);
         let title = self.render_title_bar(window, cx);
         let tabs = self.render_tabs(cx);
@@ -4313,7 +4312,6 @@ impl Render for LogdApp {
                     .child(self.dock_area.clone()),
             )
             .child(status)
-            .children(dialog_layer)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for path in paths.paths() {
                     this.open_path(path, window, cx);
@@ -4331,7 +4329,7 @@ fn control_tooltip(
     div()
         .id(id)
         .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
         })
         .child(child)
 }
@@ -5147,10 +5145,10 @@ fn next_filter_font_size(size: Option<u16>) -> Option<u16> {
 }
 
 pub fn run(initial: Vec<PathBuf>) {
-    let app = gpui_platform::application().with_assets(gpui_component_assets::Assets);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
     app.run(move |cx| {
         cx.set_app_identity("com.github.965962591.logd", "logd");
-        gpui_component::init(cx);
+        gpui_kit::init(cx);
         crate::theme::register_builtin_themes(cx);
         let selected_theme = crate::settings::load_theme_name();
         if !crate::theme::apply_named_theme(&selected_theme, None, cx) {
@@ -5158,18 +5156,15 @@ pub fn run(initial: Vec<PathBuf>) {
         }
         let initial = initial.clone();
         let options = crate::platform::window_options(cx);
-        cx.spawn(async move |cx| {
-            cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| LogdApp::new(initial, window, cx));
-                // Keep the release executable's first client area identical to dev builds.
-                // Some Windows packaging/runtime combinations adjust the requested bounds
-                // while creating the native window; resize after the platform window exists.
-                window.resize(crate::platform::initial_window_size());
-                cx.new(|cx| Root::new(view, window, cx).bordered(false))
-            })
-            .expect("failed to create logd window");
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            let view = cx.new(|cx| LogdApp::new(initial, window, cx));
+            // Keep the release executable's first client area identical to dev builds.
+            // Some Windows packaging/runtime combinations adjust the requested bounds
+            // while creating the native window; resize after the platform window exists.
+            window.resize(crate::platform::initial_window_size());
+            view
         })
-        .detach();
+        .detach_and_log_err(cx);
     });
 }
 

@@ -9,6 +9,9 @@
 //! 引擎全在 `logd-core`（mmap、稀疏行索引、多关键字匹配、并行筛选、视口数学），
 //! 这个 crate 只做 UI。分成两个 crate 是为了让引擎能脱离 gpui 单独 `cargo test`。
 
+// GPUI derive 展开需要 `gpui` 路径；仍使用 Kit 的同一套类型。
+extern crate gpui_kit as gpui;
+
 mod app;
 mod i18n;
 mod live_log;

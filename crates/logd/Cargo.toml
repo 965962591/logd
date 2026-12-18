@@ -3,7 +3,7 @@ name = "logd"
 description = "超大日志文件的筛选与阅读工具"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.100"
 license.workspace = true
 
 [[bin]]
@@ -12,10 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 logd-core = { path = "../logd-core" }
-gpui.workspace = true
-gpui_platform.workspace = true
-gpui-component.workspace = true
-gpui-component-assets.workspace = true
+gpui-kit.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
 dirs.workspace = true

@@ -1,7 +1,7 @@
 //! Shared layout values and colors derived from the active gpui-kit theme.
 
 use gpui::{rgb, App, Hsla, Rgba, SharedString, Window};
-use gpui_component::{ActiveTheme as _, ThemeMode, ThemeRegistry};
+use gpui_kit::component::{ActiveTheme as _, ThemeMode, ThemeRegistry};
 
 const DARK_SURFACE_RGB: u32 = 0x171717;
 pub const DEFAULT_LIGHT_THEME: &str = "Default Light";
@@ -79,8 +79,8 @@ pub fn apply_named_theme(name: &str, window: Option<&mut Window>, cx: &mut App) 
         return false;
     };
     let mode = config.mode;
-    gpui_component::Theme::global_mut(cx).apply_config(&config);
-    gpui_component::Theme::change(mode, window, cx);
+    gpui_kit::component::Theme::global_mut(cx).apply_config(&config);
+    gpui_kit::component::Theme::change(mode, window, cx);
     apply_dark_surface(cx);
     true
 }
@@ -131,7 +131,7 @@ pub fn palette(cx: &App) -> Palette {
 ///
 /// Dock renderers read these legacy theme tokens directly instead of going
 /// through the application's palette, so changing only the root view leaves
-/// split frames and tiles with the stock dark-theme background.
+/// split frames with the stock dark-theme background.
 pub fn apply_dark_surface(cx: &mut App) {
     if cx.theme().theme_name().as_ref() != DEFAULT_DARK_THEME {
         return;
@@ -139,16 +139,14 @@ pub fn apply_dark_surface(cx: &mut App) {
 
     let surface = dark_surface();
     {
-        let active = gpui_component::Theme::global_mut(cx);
+        let active = gpui_kit::component::Theme::global_mut(cx);
         active.background = surface;
         active.sidebar = surface;
         active.tab_bar = surface;
-        active.tiles = surface;
         active.tokens.background = surface.into();
         active.tokens.tab_bar = surface.into();
-        active.tokens.tiles = surface.into();
     }
-    gpui_component::Theme::sync_base(cx);
+    gpui_kit::component::Theme::sync_base(cx);
 }
 
 fn dark_surface() -> Hsla {
@@ -177,7 +175,7 @@ pub fn c(v: u32) -> Rgba {
 mod tests {
     use std::collections::HashSet;
 
-    use gpui_component::ThemeSet;
+    use gpui_kit::component::ThemeSet;
 
     use super::BUILTIN_THEME_SETS;
 

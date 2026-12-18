@@ -168,9 +168,9 @@ flowchart TD
 
 ### 构建环境
 
-- 安装近期的 Rust stable 和 Cargo，项目使用 Rust 2021。发布工作流使用 stable，workspace 清单声明 `rust-version = "1.85"`，锁定的依赖也各自声明工具链要求。
+- 安装 rustup。`rust-toolchain.toml` 为本地和 CI 统一固定 Rust `1.100.0`（GPUI `0.3.0` 发布提交使用的稳定工具链）；项目自身仍使用 Rust 2021。
 - Windows 使用 MSVC Rust 工具链，安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」和 Windows SDK。macOS 安装 Xcode Command Line Tools，可执行 `xcode-select --install`。
-- 首次构建需要访问 crates.io、GitHub 上的 Zed 源码以及 `Cargo.toml` 所列的 `gpui-component` Git 源。`Cargo.lock` 锁定 GPUI `0.2.2`（`d7b9b38`）和 `gpui-component` `0.5.2`（`f517e74`）。更新依赖时，`gpui` 和 `gpui_platform` 的源地址须与组件库引用的 Zed 源地址一致，避免 Cargo 解析出两套 GPUI 类型。
+- UI 依赖来自 crates.io：[GPUI Kit](https://github.com/longbridge/gpui-kit) `1.0.0` 配套使用 [独立 GPUI 仓库](https://github.com/zed-industries/gpui) 发布的 `gpui` 和 `gpui_platform` `0.3.0`。以后只更新根 `Cargo.toml` 的 `gpui-kit` 版本，再用 `cargo check -p logd` 刷新 `Cargo.lock`；用 `cargo tree --locked -p logd -i gpui` 确认只有一套 GPUI 核心类型，不单独覆盖平台或组件包版本。
 
 ### 启动、测试与构建
 

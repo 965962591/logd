@@ -11,18 +11,18 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::InteractiveElement as _;
 use gpui::StatefulInteractiveElement as _;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::checkbox::Checkbox;
-use gpui_component::dock::{
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dock::{
     panel_handle, register_panel, BasePanel, BasePanelView, DockArea, DockAreaRenderer,
     DockContext, DockSkin, DropIndicator, NodeId, Panel, PanelControl, PanelEvent, PanelHandle,
-    PanelInfo, PanelState, TabGroupContext, TabGroupRenderer, TilesRenderer,
+    PanelInfo, PanelState, TabGroupContext, TabGroupRenderer,
 };
-use gpui_component::input::{Input, InputState};
-use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_component::{h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _};
 
 use crate::app::{LogdApp, MarkedLogLine};
 use crate::i18n::{text, Key, Language};
@@ -110,10 +110,6 @@ impl DockAreaRenderer for LogdDockSkin {
             inner: self.inner.tab_group_renderer(),
             app: self.app.clone(),
         })
-    }
-
-    fn tiles_renderer(&self) -> Rc<dyn TilesRenderer> {
-        self.inner.tiles_renderer()
     }
 }
 
@@ -915,7 +911,7 @@ impl MarkPanel {
                     .justify_center()
                     .text_color(palette.tab_active_indicator)
                     .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(text(Key::Unmark, language))
+                        gpui_kit::component::tooltip::Tooltip::new(text(Key::Unmark, language))
                             .build(window, cx)
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -1978,7 +1974,7 @@ impl Render for SearchResultsPanel {
 #[cfg(test)]
 mod tests {
     use super::{filter_column_count, restored_visibility, visibility_state, FILTER_PANEL};
-    use gpui_component::dock::PanelState;
+    use gpui_kit::component::dock::PanelState;
 
     #[test]
     fn panel_visibility_round_trips_through_json() {

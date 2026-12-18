@@ -21,7 +21,11 @@ pub fn window_options(cx: &App) -> WindowOptions {
             ..Default::default()
         }),
         is_movable: true,
-        window_bounds: Some(gpui::WindowBounds::centered(initial_window_size(), cx)),
+        window_bounds: Some(gpui::WindowBounds::centered(
+            None,
+            initial_window_size(),
+            cx,
+        )),
         window_min_size: Some(size(px(760.), px(480.))),
         window_decorations: Some(WindowDecorations::Client),
         app_owns_titlebar_drag: true,

@@ -34,7 +34,7 @@ jobs:
           ref: ${{ env.RELEASE_TAG || github.sha }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install --no-self-update
 
       - name: Verify tag matches Cargo version
         id: package
@@ -77,7 +77,7 @@ jobs:
           ref: ${{ needs.version.outputs.commit }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install --no-self-update
 
       - name: Cache Rust build files
         uses: Swatinem/rust-cache@v2
@@ -224,7 +224,7 @@ jobs:
           ref: ${{ needs.version.outputs.commit }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install --no-self-update
 
       - name: Cache Rust build files
         uses: Swatinem/rust-cache@v2

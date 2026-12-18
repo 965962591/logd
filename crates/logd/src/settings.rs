@@ -1,7 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use gpui_component::dock::{DockAreaState, DockPlacement};
+use gpui_kit::component::dock::{DockAreaState, DockPlacement};
 
 const FILTER_PLACEMENT_KEY: &str = "filter_placement";
 const FUZZY_SEARCH_KEY: &str = "fuzzy_search_enabled";

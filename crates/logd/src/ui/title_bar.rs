@@ -5,10 +5,10 @@ use std::sync::{Arc, LazyLock};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::menu::PopupMenu;
-use gpui_component::popover::Popover;
-use gpui_component::{
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{
     h_flex, Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
 };
 
@@ -503,6 +503,8 @@ fn control(
                 action(window, cx);
             })
         })
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tooltip).build(window, cx))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
+        })
         .child(Icon::new(icon).small())
 }

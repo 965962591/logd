@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::*;
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_component::{h_flex, v_flex};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::{h_flex, v_flex};
 use logd_core::{Encoding, FileSource, FilterSpec, MatcherSet};
 use logdrain::Miner;
 use rayon::prelude::*;
