@@ -303,8 +303,15 @@ impl Document {
 
     /// The header is kept in both states as long as the view includes this range.
     pub fn fold_header_at(&self, file_line: u64) -> Option<bool> {
+        let (header, collapsed) = self.fold_header_for_line(file_line)?;
+        (header == file_line).then_some(collapsed)
+    }
+
+    /// Find the visible toggle target from any line inside a fold.
+    pub fn fold_header_for_line(&self, file_line: u64) -> Option<(u64, bool)> {
         let f = &self.folds[self.fold_for_line(file_line)?];
-        (self.base_row_to_file_line(f.base_row) == Some(file_line)).then_some(f.collapsed)
+        let header = self.base_row_to_file_line(f.base_row)?;
+        (header < f.end).then_some((header, f.collapsed))
     }
 
     /// Original inclusive file boundaries of a header hiding rows in this view.
@@ -981,6 +988,7 @@ mod tests {
         assert_eq!(visible(&d), vec![40, 41, 42, 45]);
         assert!(d.toggle_fold_at(42));
         assert_eq!(d.fold_header_at(42), Some(false));
+        assert_eq!(d.fold_header_for_line(43), Some((42, false)));
         assert_eq!(d.collapsed_fold_range_at(42), None);
         assert_eq!(visible(&d), vec![40, 41, 42, 43, 44]);
         assert!(d.toggle_fold_at(42));
@@ -988,6 +996,7 @@ mod tests {
         assert!(d.toggle_fold_at(42));
         assert!(d.cancel_fold_at(43));
         assert_eq!(d.fold_header_at(42), None);
+        assert_eq!(d.fold_header_for_line(43), None);
         assert!(!d.toggle_fold_at(42));
     }
 

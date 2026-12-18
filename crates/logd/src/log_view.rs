@@ -209,7 +209,10 @@ impl ResultSelection {
         self.first == Some(line) || self.second == Some(line)
     }
 
-    fn pick(&mut self, line: u64) {
+    fn pick(&mut self, line: u64, anchor: Option<u64>) {
+        if self.first.is_none() {
+            self.first = anchor.filter(|&anchor| anchor != line);
+        }
         if self.second == Some(line) {
             self.second = None;
         } else if self.first == Some(line) {
@@ -246,6 +249,11 @@ impl LineSelection {
 }
 
 impl TextSelection {
+    fn multi_line_range(self) -> Option<std::ops::RangeInclusive<u64>> {
+        let (start, end) = self.ordered();
+        (start.file_line != end.file_line).then_some(start.file_line..=end.file_line)
+    }
+
     fn ordered(self) -> (TextPoint, TextPoint) {
         if self.anchor <= self.active {
             (self.anchor, self.active)
@@ -1817,16 +1825,41 @@ impl LogView {
         if self.editing_line.is_some() {
             return None;
         }
-        if let Some(selection) = self.selection {
-            let range = selection.range();
+        let selection = self.selection.map(LineSelection::range).or_else(|| {
+            self.text_selection
+                .and_then(TextSelection::multi_line_range)
+        });
+        if let Some(range) = selection {
             let (start, last) = (*range.start(), *range.end());
             if range.contains(&file_line) && self.doc.can_fold_range(start, last) {
                 return Some(FoldMenuAction::Fold(start, last));
             }
         }
         self.doc
-            .fold_header_at(file_line)
-            .map(|collapsed| FoldMenuAction::Toggle(file_line, collapsed))
+            .fold_header_for_line(file_line)
+            .map(|(header, collapsed)| FoldMenuAction::Toggle(header, collapsed))
+    }
+
+    fn text_menu_commands(&self, cx: &App) -> (bool, Option<String>) {
+        let spans_rows = self
+            .text_selection
+            .and_then(TextSelection::multi_line_range)
+            .is_some()
+            || self
+                .selection
+                .is_some_and(|selection| selection.anchor_line != selection.active_line);
+        if spans_rows {
+            // Don't decode a potentially huge selection just to build the menu.
+            return (true, None);
+        }
+        let selection = self.selected_text(cx);
+        (
+            selection.is_some(),
+            selection
+                .as_deref()
+                .and_then(filter_keyword)
+                .map(str::to_owned),
+        )
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2250,11 +2283,16 @@ impl LogView {
                         {
                             this.result_selection = ResultSelection::default();
                         }
+                        let anchor = this.doc.pinned_file_line().filter(|&line| {
+                            this.doc.is_display_result(line)
+                                && this.doc.row_to_file_line(this.doc.file_line_to_row(line))
+                                    == Some(line)
+                        });
                         this.clear_text_selection(cx);
                         this.doc.clear_pin();
                         this.active_input_line = None;
                         this.selection = None;
-                        this.result_selection.pick(file_line);
+                        this.result_selection.pick(file_line, anchor);
                         window.focus(&this.focus, cx);
                         cx.notify();
                         return;
@@ -2869,7 +2907,7 @@ impl Render for LogView {
             .context_menu(move |mut menu, window, cx| {
                 let position = window.mouse_position();
                 let Ok((
-                    selection,
+                    (can_copy, keyword),
                     file_line,
                     fold_action,
                     result_pair,
@@ -2883,15 +2921,11 @@ impl Render for LogView {
                         .flatten()
                         .and_then(|row| this.doc.row_to_file_line(row));
                     let in_gutter = position.x < this.last_area.origin.x + px(gutter_w);
-                    let fold_action = if in_gutter {
-                        file_line.and_then(|line| this.fold_action(line))
-                    } else {
-                        None
-                    };
+                    let fold_action = file_line.and_then(|line| this.fold_action(line));
                     let selection = if this.editing_line.is_none() && !in_gutter {
-                        this.selected_text(cx)
+                        this.text_menu_commands(cx)
                     } else {
-                        None
+                        (false, None)
                     };
                     let result_pair = file_line
                         .and(this.result_selection.pair())
@@ -2950,6 +2984,8 @@ impl Render for LogView {
                                     };
                                     if changed {
                                         this.selection = None;
+                                        this.clear_text_selection(cx);
+                                        this.active_input_line = None;
                                         cx.notify();
                                     }
                                 })
@@ -2959,12 +2995,13 @@ impl Render for LogView {
                     if matches!(action, FoldMenuAction::Fold(..))
                         && !cancel_fold
                         && result_pair.is_none()
+                        && !can_copy
                     {
                         return menu;
                     }
                 }
 
-                if let Some(selection) = &selection {
+                if can_copy {
                     let copy_handle = context_handle.clone();
                     menu = menu.item(PopupMenuItem::new(text(Key::Copy, language)).on_click(
                         move |_, _, cx| {
@@ -2973,7 +3010,7 @@ impl Render for LogView {
                                 .ok();
                         },
                     ));
-                    if let Some(keyword) = filter_keyword(selection).map(str::to_owned) {
+                    if let Some(keyword) = keyword {
                         let add_handle = context_handle.clone();
                         menu = menu.item(
                             PopupMenuItem::new(text(Key::AddSelectionToFilters, language))
@@ -2991,7 +3028,7 @@ impl Render for LogView {
                 let Some(file_line) = file_line else {
                     return menu;
                 };
-                if selection.is_some() && (cancel_fold || collapse_context) {
+                if can_copy && (cancel_fold || collapse_context) {
                     menu = menu.separator();
                 }
                 for (label, available) in [
@@ -3319,8 +3356,8 @@ mod tests {
 
     use super::{
         filter_keyword, filter_match_ordinal, find_filter_match, incremental_refresh_results,
-        merge_refreshed_lines, union_sorted, LineSelection, RefreshScanSnapshot, TextPoint,
-        TextSelection,
+        merge_refreshed_lines, union_sorted, LineSelection, RefreshScanSnapshot, ResultSelection,
+        TextPoint, TextSelection,
     };
 
     fn selection(anchor: (u64, usize), active: (u64, usize)) -> TextSelection {
@@ -3334,6 +3371,34 @@ mod tests {
                 byte: active.1,
             },
         }
+    }
+
+    #[test]
+    fn ctrl_click_extends_the_plain_click_and_still_allows_two_ctrl_clicks() {
+        let mut picked = ResultSelection::default();
+        picked.pick(20, Some(90));
+        assert_eq!(picked.pair(), Some((90, 20)));
+        picked.pick(20, None);
+        assert!(picked.contains(90));
+        assert!(!picked.contains(20));
+
+        let mut picked = ResultSelection::default();
+        picked.pick(9, Some(9));
+        assert!(picked.contains(9));
+        assert_eq!(picked.pair(), None);
+        picked.pick(15, None);
+        assert_eq!(picked.pair(), Some((9, 15)));
+
+        let mut picked = ResultSelection::default();
+        picked.pick(14, None);
+        picked.pick(21, None);
+        assert_eq!(picked.pair(), Some((14, 21)));
+    }
+
+    #[test]
+    fn only_multi_line_text_selection_has_a_fold_range() {
+        assert_eq!(selection((4, 2), (2, 3)).multi_line_range(), Some(2..=4));
+        assert_eq!(selection((3, 5), (3, 0)).multi_line_range(), None);
     }
 
     #[test]
