@@ -341,6 +341,8 @@ pub struct LogdApp {
     search_history: Vec<String>,
     keyword: Entity<InputState>,
     search_history_select: Entity<ComboboxState<Vec<String>>>,
+    search_expansion: title_bar::SearchExpansion,
+    search_controls_focus: FocusHandle,
     search_suggestions: Vec<String>,
     search_suggestions_open: bool,
     search_suggestion_index: Option<usize>,
@@ -385,6 +387,7 @@ impl LogdApp {
         });
         let search_history_select =
             cx.new(|cx| ComboboxState::new(search_history.clone(), Vec::new(), window, cx));
+        let search_controls_focus = cx.focus_handle();
         let filter_text = cx.new(|cx| {
             InputState::new(window, cx).placeholder(text(Key::FilterTextPlaceholder, language))
         });
@@ -421,6 +424,12 @@ impl LogdApp {
                             state.clear_selection(cx);
                         });
                     }
+                    // Opening an empty input must let the user start typing.
+                    // Here an edit has actually removed the keyword.
+                    if value.is_empty() {
+                        this.collapse_empty_search(window, cx);
+                        return;
+                    }
                     this.refresh_search_suggestions(&value, window, cx);
                 }
                 if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -445,14 +454,21 @@ impl LogdApp {
         cx.subscribe_in(
             &search_history_select,
             window,
-            |this, _, ev: &ComboboxEvent<Vec<String>>, window, cx| {
-                if let ComboboxEvent::Change(values) = ev {
+            |this, _, ev: &ComboboxEvent<Vec<String>>, window, cx| match ev {
+                ComboboxEvent::Change(values) => {
                     if let Some(value) = values.first() {
                         this.accept_search_value(value.clone(), window, cx);
                     }
                 }
+                ComboboxEvent::Confirm(_) => {
+                    this.collapse_empty_search(window, cx);
+                }
             },
         )
+        .detach();
+        cx.on_focus_out(&search_controls_focus, window, |this, _, window, cx| {
+            this.collapse_empty_search(window, cx);
+        })
         .detach();
         cx.subscribe(&filter_fore, |_, _, _: &ColorPickerEvent, cx| cx.notify())
             .detach();
@@ -587,6 +603,8 @@ impl LogdApp {
             search_history,
             keyword,
             search_history_select,
+            search_expansion: title_bar::SearchExpansion::default(),
+            search_controls_focus,
             search_suggestions: Vec::new(),
             search_suggestions_open: false,
             search_suggestion_index: None,
@@ -1106,7 +1124,9 @@ impl LogdApp {
         self.search_suggestion_index = None;
         self.keyword
             .update(cx, |state, cx| state.set_value(value.clone(), window, cx));
-        if value.ends_with(':') || value.ends_with('=') {
+        if value.trim().is_empty() {
+            self.collapse_empty_search(window, cx);
+        } else if value.ends_with(':') || value.ends_with('=') {
             self.refresh_search_suggestions(&value, window, cx);
             window.focus(&self.keyword.read(cx).focus_handle(cx), cx);
         } else {
@@ -1621,11 +1641,35 @@ impl LogdApp {
             .update(cx, |state, cx| state.set_value(value, window, cx));
     }
 
-    fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_expansion.set_open(true, cx.reduce_motion());
         let focus = self.keyword.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         self.keyword
             .update(cx, |state, cx| state.select_all(window, cx));
+        cx.notify();
+    }
+
+    fn collapse_empty_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.keyword.read(cx).value();
+        if !self.search_expansion.open || !value.trim().is_empty() {
+            return;
+        }
+        self.search_expansion.set_open(false, cx.reduce_motion());
+        self.search_suggestions_open = false;
+        self.search_suggestion_index = None;
+        if !value.is_empty() {
+            self.keyword
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        // Don't hide an active query behind an empty search icon.
+        if !self.search_query.is_empty() || !self.search_keywords.is_empty() {
+            self.set_global_search(String::new(), window, cx);
+        }
+        if self.search_controls_focus.contains_focused(window, cx) {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
     }
 
     fn begin_edit_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2779,13 +2823,6 @@ impl LogdApp {
         let mark_panel_open = self.mark_panel.read(cx).visible();
         let search_results_open = self.search_results_panel.read(cx).visible();
         let regex_table_open = self.regex_table_panel.read(cx).visible();
-        let search_history = self.search_history.clone();
-        let has_search_history = !search_history.is_empty();
-        let search_history_select = self.search_history_select.clone();
-        let search_suggestions = self.search_suggestions.clone();
-        let search_suggestions_open = self.search_suggestions_open;
-        let search_suggestion_index = self.search_suggestion_index;
-        let keyword = self.keyword.clone();
         let lang = self.language;
         let filter_toggle_app = app.clone();
         let search_results_toggle_app = app.clone();
@@ -2820,6 +2857,7 @@ impl LogdApp {
             .flex_none()
             .items_center()
             .gap_1()
+            .pl_1()
             .child(title_bar::capture_toggle(
                 capture_running,
                 text(
@@ -2920,6 +2958,35 @@ impl LogdApp {
                 },
             ))
             .into_any_element();
+        let input = self
+            .search_expansion
+            .open
+            .then(|| self.render_search_input(window, cx));
+        let open_search = window.listener_for(&app, |this, _, window, cx| {
+            this.focus_search(window, cx);
+        });
+        let search = self
+            .search_expansion
+            .render(input, window, cx, lang, open_search)
+            .into_any_element();
+        let close_app = cx.weak_entity();
+        title_bar::render(left, search, right, window, lang, cx, move |window, cx| {
+            close_app
+                .update(cx, |app, cx| app.request_close(window, cx))
+                .ok();
+        })
+        .into_any_element()
+    }
+
+    fn render_search_input(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let app = cx.entity();
+        let palette = theme::palette(cx);
+        let lang = self.language;
+        let has_search_history = !self.search_history.is_empty();
+        let search_history_select = self.search_history_select.clone();
+        let search_suggestions = self.search_suggestions.clone();
+        let search_suggestion_index = self.search_suggestion_index;
+        let keyword = self.keyword.clone();
         let clear_app = app.clone();
         let search_input_app = app.clone();
         let fuzzy_toggle_app = app.clone();
@@ -2978,10 +3045,11 @@ impl LogdApp {
                             ))
                             .on_action(window.listener_for(
                                 &search_input_app,
-                                |this, _: &Escape, _, cx| {
+                                |this, _: &Escape, window, cx| {
                                     cx.stop_propagation();
                                     this.search_suggestions_open = false;
                                     this.search_suggestion_index = None;
+                                    this.collapse_empty_search(window, cx);
                                     cx.notify();
                                 },
                             ))
@@ -3071,16 +3139,21 @@ impl LogdApp {
                 cx.stop_propagation();
             })
             .children(suggestion_rows);
-        let center = h_flex()
+        h_flex()
+            .id("title-search-input")
+            .track_focus(&self.search_controls_focus)
             .relative()
             .w_full()
             .h_full()
             .min_w_0()
-            // This field is painted over the title bar's native drag regions.
-            // Occlusion removes those hitboxes behind the field without
-            // swallowing mouse events needed by text selection or the history
-            // trigger.
-            .occlude()
+            .on_mouse_down_out(window.listener_for(&app, |this, _, window, cx| {
+                // The history list is a deferred popup outside the input's
+                // bounds. Let its own dismissal or selection handle the click.
+                let history = this.search_history_select.read(cx).focus_handle(cx);
+                if !history.contains_focused(window, cx) {
+                    this.collapse_empty_search(window, cx);
+                }
+            }))
             // The title-bar search overlay sits above the log view. Stop wheel
             // bubbling at this boundary after the popup's own scroll handler has
             // consumed it, so the log viewport never scrolls underneath.
@@ -3097,25 +3170,10 @@ impl LogdApp {
                     .h_full()
                     .child(search_history_combo),
             )
-            .when(search_suggestions_open, |center| {
+            .when(self.search_suggestions_open, |center| {
                 center.child(deferred(suggestions_popup))
             })
-            .into_any_element();
-        let close_app = cx.weak_entity();
-        title_bar::render(
-            left,
-            center,
-            right,
-            window,
-            self.language,
-            cx,
-            move |window, cx| {
-                close_app
-                    .update(cx, |app, cx| app.request_close(window, cx))
-                    .ok();
-            },
-        )
-        .into_any_element()
+            .into_any_element()
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {

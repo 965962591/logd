@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -18,19 +19,16 @@ use crate::theme;
 const HEIGHT: f32 = 34.0;
 const CONTROL_WIDTH: f32 = 46.0;
 const WINDOW_CONTROLS_WIDTH: f32 = CONTROL_WIDTH * 3.0;
-const SIDE_DRAG_MIN_WIDTH: f32 = 64.0;
-const RIGHT_BUTTONS_MIN_WIDTH: f32 = 120.0;
-const RIGHT_SLOT_MIN_WIDTH: f32 =
-    WINDOW_CONTROLS_WIDTH + SIDE_DRAG_MIN_WIDTH + RIGHT_BUTTONS_MIN_WIDTH;
+const TITLE_DRAG_MIN_WIDTH: Pixels = px(16.);
 const SEARCH_MIN_WIDTH: f32 = 300.0;
-// Size the search box against the full title bar, rather than against the
-// flex-sized side slots, so its visual center stays aligned with the window.
+const SEARCH_BUTTON_SIZE: Pixels = px(28.);
+const SEARCH_TRANSITION: Duration = Duration::from_millis(180);
 const SEARCH_WIDTH_RATIO: f32 = 0.4;
 const APP_ICON_BYTES: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/2.png"));
 const REGEX_TABLE_SVG: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/re.svg"));
-const SEARCH_SVG: &[u8] = include_bytes!(concat!(
+const FUZZY_SEARCH_SVG: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../public/search.svg"
 ));
@@ -63,6 +61,82 @@ static SEARCH_ENABLE_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
         SEARCH_ENABLE_SVG.to_vec(),
     ))
 });
+
+#[derive(Default)]
+pub(crate) struct SearchExpansion {
+    pub(crate) open: bool,
+    transition: Option<(f32, Instant)>,
+}
+
+impl SearchExpansion {
+    fn amount(&self, now: Instant, reduce_motion: bool) -> f32 {
+        let target = if self.open { 1. } else { 0. };
+        if let Some((from, start)) = self.transition.filter(|_| !reduce_motion) {
+            let t = now.duration_since(start).as_secs_f32() / SEARCH_TRANSITION.as_secs_f32();
+            if t < 1. {
+                let eased = 1. - (1. - t).powi(3);
+                return from + (target - from) * eased;
+            }
+        }
+        target
+    }
+
+    pub(crate) fn set_open(&mut self, open: bool, reduce_motion: bool) {
+        if self.open != open {
+            let now = Instant::now();
+            self.transition = (!reduce_motion).then(|| (self.amount(now, false), now));
+            self.open = open;
+        }
+    }
+
+    pub(crate) fn render(
+        &self,
+        input: Option<AnyElement>,
+        window: &mut Window,
+        cx: &App,
+        lang: Language,
+        on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let amount = self.amount(Instant::now(), cx.reduce_motion());
+        if (self.open && amount < 1.) || (!self.open && amount > 0.) {
+            window.request_animation_frame();
+        }
+        let palette = theme::palette(cx);
+        let button_label = text(Key::OpenSearch, lang);
+        let target_width =
+            (window.viewport_size().width * SEARCH_WIDTH_RATIO).max(px(SEARCH_MIN_WIDTH));
+        let width = SEARCH_BUTTON_SIZE + (target_width - SEARCH_BUTTON_SIZE) * amount;
+        h_flex()
+            .w(width)
+            .min_w(SEARCH_BUTTON_SIZE)
+            .max_w(relative(1.))
+            .h(SEARCH_BUTTON_SIZE)
+            .justify_end()
+            .occlude()
+            .map(|bar| match input {
+                Some(input) => bar.child(input),
+                None => bar
+                    .when(amount > 0., |bar| {
+                        bar.bg(palette.input_background).rounded(px(8.))
+                    })
+                    .child(
+                        Button::new("title-open-search")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Search)
+                            .text_color(palette.foreground)
+                            .w(SEARCH_BUTTON_SIZE)
+                            .h_full()
+                            .accessibility_label(button_label)
+                            .tooltip(button_label)
+                            .on_click(move |event, window, cx| {
+                                cx.stop_propagation();
+                                on_open(event, window, cx);
+                            }),
+                    ),
+            })
+    }
+}
 
 struct TitleMenuState {
     menu: Option<Entity<PopupMenu>>,
@@ -204,7 +278,7 @@ pub fn fuzzy_search_toggle(
             .flex_none()
             .into_any_element()
     } else {
-        inline_icon(SEARCH_SVG, palette).into_any_element()
+        inline_icon(FUZZY_SEARCH_SVG, palette).into_any_element()
     };
     Button::new("title-toggle-fuzzy-search")
         .children(vec![icon])
@@ -315,7 +389,7 @@ pub fn show_only_toggle(
 
 pub fn render(
     left: AnyElement,
-    center: AnyElement,
+    search: AnyElement,
     right: AnyElement,
     window: &mut Window,
     lang: Language,
@@ -325,32 +399,13 @@ pub fn render(
     let maximized = window.is_maximized();
     let palette = theme::palette(cx);
 
-    // Lay the search field over the full title bar. The left and right slots
-    // remain in normal flow below it, preserving their drag/button hitboxes;
-    // only the input itself is centered by this overlay.
-    let center_slot = h_flex()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .h_full()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w(relative(SEARCH_WIDTH_RATIO))
-                .min_w(px(SEARCH_MIN_WIDTH))
-                .flex_none()
-                .child(center),
-        );
-
     h_flex()
         .id("app-title-bar")
         .relative()
         .flex_none()
         .w_full()
         .h(px(HEIGHT))
+        .pr(px(WINDOW_CONTROLS_WIDTH))
         .items_center()
         .bg(palette.title_bar)
         .border_b_1()
@@ -362,46 +417,27 @@ pub fn render(
         .when(!cfg!(windows), |el| {
             el.on_double_click(|_, window, _| window.zoom_window())
         })
+        .child(div().h_full().min_w_0().overflow_hidden().child(left))
+        // Only the space between the menus and the ADB controls is shared by
+        // the search and the drag region. Growing the search takes space from
+        // its left, without covering menus or moving any right-side controls.
         .child(
             h_flex()
                 .h_full()
                 .flex_1()
-                .min_w_0()
-                .overflow_hidden()
+                .min_w(SEARCH_BUTTON_SIZE + TITLE_DRAG_MIN_WIDTH)
                 .items_center()
-                .child(left)
-                .child(drag_region("title-drag-left", SIDE_DRAG_MIN_WIDTH)),
-        )
-        .child(
-            h_flex()
-                .h_full()
-                .flex_1()
-                .min_w_0()
-                // The nested right slot reserves the native window controls
-                // with padding. Keep enough width for that padding, its drag
-                // hitbox, and the three title-bar action buttons; otherwise
-                // overflow_hidden clips the buttons and their SVG icons.
-                .min_w(px(RIGHT_SLOT_MIN_WIDTH))
-                .overflow_hidden()
-                .justify_end()
                 .child(
-                    h_flex()
+                    div()
+                        .id("title-drag")
                         .h_full()
                         .flex_1()
-                        .min_w_0()
-                        // Reserve the absolutely positioned window controls
-                        // without changing the slot width used for centering.
-                        .pr(px(WINDOW_CONTROLS_WIDTH))
-                        .justify_end()
-                        // The space before the window controls needs its own
-                        // hitbox; otherwise it cannot move the window on Windows.
-                        .child(drag_region("title-drag-right", SIDE_DRAG_MIN_WIDTH))
-                        .child(right),
-                ),
+                        .min_w(TITLE_DRAG_MIN_WIDTH)
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                .child(search),
         )
-        // Paint the centered search overlay after the side slots so the input
-        // stays interactive where their drag hitboxes would otherwise overlap.
-        .child(center_slot)
+        .child(right)
         // Keep native window controls out of the flex flow. They remain
         // anchored to the window edge when the title bar is space-constrained.
         .child(
@@ -451,17 +487,6 @@ pub fn render(
                     on_close,
                 )),
         )
-}
-
-fn drag_region(id: &'static str, min_width: f32) -> impl IntoElement {
-    div()
-        .id(id)
-        .h_full()
-        .flex_1()
-        // Keep a real, non-zero hitbox even when the title bar is narrow or
-        // the neighboring search/menu content is measured as min-content.
-        .min_w(px(min_width))
-        .window_control_area(WindowControlArea::Drag)
 }
 
 fn control(
