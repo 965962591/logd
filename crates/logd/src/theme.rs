@@ -39,6 +39,7 @@ pub struct Palette {
     pub title_bar: Hsla,
     pub title_bar_border: Hsla,
     pub control_hover: Hsla,
+    pub confirm: Hsla,
     pub danger: Hsla,
     pub danger_foreground: Hsla,
     pub caret: Hsla,
@@ -106,6 +107,12 @@ pub fn palette(cx: &App) -> Palette {
         title_bar: active.title_bar,
         title_bar_border: active.title_bar_border,
         control_hover: active.list_hover,
+        // The stronger green stays legible on a light editor surface.
+        confirm: if active.mode.is_dark() {
+            active.green_light
+        } else {
+            active.green
+        },
         danger: active.danger,
         danger_foreground: active.danger_foreground,
         caret: active.caret,

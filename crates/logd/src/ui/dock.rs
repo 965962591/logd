@@ -558,6 +558,13 @@ impl FilterPanel {
         cx.notify();
     }
 
+    /// On the UI thread, reveal a newly saved rule's group if it was collapsed.
+    pub(crate) fn reveal_group(&mut self, group: &str, cx: &mut Context<Self>) {
+        if self.collapsed_groups.remove(group) {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_drag_preview(
         &mut self,
         preview: Option<FilterDragPreview>,

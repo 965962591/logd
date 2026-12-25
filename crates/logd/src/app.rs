@@ -431,6 +431,7 @@ pub struct LogdApp {
     filter_scope: FilterScope,
     selected_filter: Option<usize>,
     editing_filter: Option<usize>,
+    filter_copy: Option<FilterSpec>,
     filter_editor_open: bool,
     show_filter_match_position: bool,
     filter_group_order: Vec<String>,
@@ -717,6 +718,7 @@ impl LogdApp {
             filter_scope: FilterScope::default(),
             selected_filter: None,
             editing_filter: None,
+            filter_copy: None,
             filter_editor_open: false,
             show_filter_match_position: true,
             filter_group_order: crate::settings::load_filter_group_order(),
@@ -1764,6 +1766,7 @@ impl LogdApp {
     pub(crate) fn begin_add_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_editor_open = true;
         self.editing_filter = None;
+        self.filter_copy = None;
         self.filter_regex = false;
         self.filter_highlight_numbers = false;
         self.filter_editor_error = None;
@@ -1874,8 +1877,29 @@ impl LogdApp {
             return;
         };
         let filter = self.filters[index].clone();
-        self.filter_editor_open = true;
         self.editing_filter = Some(index);
+        self.filter_copy = None;
+        self.populate_filter_editor(&filter, window, cx);
+    }
+
+    fn begin_filter_copy(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(filter) = self.filters.get(index).cloned() else {
+            return;
+        };
+        self.editing_filter = None;
+        self.populate_filter_editor(&filter, window, cx);
+        // Keep settings not surfaced in the editor, without adding a live rule yet.
+        self.filter_copy = Some(filter);
+        cx.notify();
+    }
+
+    fn populate_filter_editor(
+        &mut self,
+        filter: &FilterSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.filter_editor_open = true;
         self.filter_regex = filter.regex;
         self.filter_editor_error = None;
         self.filter_highlight_numbers =
@@ -1890,19 +1914,28 @@ impl LogdApp {
             .update(cx, |state, cx| state.set_value(groups, window, cx));
         self.filter_number_ordinals
             .update(cx, |state, cx| state.set_value(numbers, window, cx));
-        self.filter_text
-            .update(cx, |state, cx| state.set_value(filter.text, window, cx));
-        self.filter_description.update(cx, |state, cx| {
-            state.set_value(filter.description, window, cx)
+        self.filter_text.update(cx, |state, cx| {
+            state.set_value(filter.text.as_str(), window, cx)
         });
-        self.filter_group
-            .update(cx, |state, cx| state.set_value(filter.group, window, cx));
+        self.filter_description.update(cx, |state, cx| {
+            state.set_value(filter.description.as_str(), window, cx)
+        });
+        self.filter_group.update(cx, |state, cx| {
+            state.set_value(filter.group.as_str(), window, cx)
+        });
         self.filter_scope = filter.scope;
         self.filter_bold = filter.bold;
         self.filter_font_size = filter.font_size;
         set_picker_color(&self.filter_fore, filter.fore, window, cx);
         set_picker_color(&self.filter_back, filter.back, window, cx);
         window.focus(&self.filter_text.read(cx).focus_handle(cx), cx);
+    }
+
+    fn close_filter_editor(&mut self) {
+        self.filter_editor_open = false;
+        self.editing_filter = None;
+        self.filter_copy = None;
+        self.filter_editor_error = None;
     }
 
     fn commit_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1933,13 +1966,14 @@ impl LogdApp {
             } else {
                 RegexHighlight::from_group(&self.filter_capture_group.read(cx).value())
             },
-            ..editing.map_or_else(
-                || FilterSpec {
+            ..editing
+                .map(|index| &self.filters[index])
+                .or(self.filter_copy.as_ref())
+                .cloned()
+                .unwrap_or_else(|| FilterSpec {
                     mode: HighlightMode::Field,
                     ..Default::default()
-                },
-                |index| self.filters[index].clone(),
-            )
+                })
         };
         if let Some(error) = filter_regex_error(&draft, self.language) {
             self.filter_editor_error = Some(error);
@@ -1950,12 +1984,12 @@ impl LogdApp {
             self.filters[index] = draft;
             self.selected_filter = Some(index);
         } else {
+            self.filter_panel
+                .update(cx, |panel, cx| panel.reveal_group(&draft.group, cx));
             self.filters.push(draft);
             self.selected_filter = Some(self.filters.len() - 1);
         }
-        self.filter_editor_error = None;
-        self.filter_editor_open = false;
-        self.editing_filter = None;
+        self.close_filter_editor();
         self.filter_text
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.filter_description
@@ -2004,7 +2038,7 @@ impl LogdApp {
         after: bool,
         cx: &mut Context<Self>,
     ) {
-        let groups = preview_filter_groups(&self.filters, &self.filter_group_order, None);
+        let groups = filter_groups_in_display_order(&self.filters, &self.filter_group_order);
         let Some(visible) = reordered_group_names(&groups, from, target, after) else {
             return;
         };
@@ -2063,8 +2097,7 @@ impl LogdApp {
         self.selected_filter = (index < self.filters.len())
             .then_some(index)
             .or_else(|| self.filters.len().checked_sub(1));
-        self.filter_editor_open = false;
-        self.editing_filter = None;
+        self.close_filter_editor();
         self.filters_changed(cx);
     }
 
@@ -4344,6 +4377,7 @@ impl LogdApp {
             filters,
             selected,
             editor_open,
+            creating_filter,
             editor_text,
             editor_capture_group,
             editor_number_ordinals,
@@ -4370,6 +4404,7 @@ impl LogdApp {
                 state.filters.clone(),
                 state.selected_filter,
                 state.filter_editor_open,
+                state.editing_filter.is_none(),
                 state.filter_text.clone(),
                 state.filter_capture_group.clone(),
                 state.filter_number_ordinals.clone(),
@@ -4391,11 +4426,7 @@ impl LogdApp {
             )
         };
 
-        let groups = preview_filter_groups(
-            &filters,
-            &app.read(cx).filter_group_order,
-            drag_preview.as_ref(),
-        );
+        let groups = filter_groups_in_display_order(&filters, &app.read(cx).filter_group_order);
         let can_reorder_groups = groups.len() > 1;
         let cancel_app = app.clone();
         let reset_fore_app = app.clone();
@@ -4472,6 +4503,27 @@ impl LogdApp {
                         })
                         .child(Input::new(&editor_description).small())
                         .child(Input::new(&editor_group).small())
+                        .when(creating_filter && groups.iter().any(|(name, _)| !name.is_empty()), |form| {
+                            form.child(
+                                v_flex().gap_1()
+                                    .child(div().text_color(palette.muted).child(text(Key::FilterExistingGroups, lang)))
+                                    .child(h_flex().flex_wrap().gap_1().children(
+                                        groups.iter().filter(|(name, _)| !name.is_empty()).map(|(name, _)| {
+                                            let name: SharedString = name.clone().into();
+                                            Button::new(SharedString::from(format!("filter-group-suggestion:{name}")))
+                                                .xsmall()
+                                                .outline()
+                                                .max_w_full()
+                                                .label(name.clone())
+                                                .on_click(window.listener_for(app, move |this, _, window, cx| {
+                                                    this.filter_group.update(cx, |input, cx| {
+                                                        input.set_value(name.clone(), window, cx);
+                                                    });
+                                                }))
+                                        }),
+                                    )),
+                            )
+                        })
                         .child(control_tooltip(
                             "filter-editor-scope-tooltip",
                             format!(
@@ -4635,6 +4687,7 @@ impl LogdApp {
                         .child(
                             h_flex()
                                 .justify_end()
+                                .gap_2()
                                 .child(control_tooltip(
                                     "filter-editor-cancel-tooltip",
                                     text(Key::Cancel, lang),
@@ -4649,8 +4702,7 @@ impl LogdApp {
                                                 .on_click(window.listener_for(
                                                     &cancel_app,
                                                     |this, _, _, cx| {
-                                                        this.filter_editor_open = false;
-                                                        this.editing_filter = None;
+                                                        this.close_filter_editor();
                                                         cx.notify();
                                                     },
                                                 )),
@@ -4665,7 +4717,9 @@ impl LogdApp {
                                         .outline()
                                         .child(
                                             Button::new("filter-editor-save")
-                                                .icon(IconName::Check)
+                                                .success()
+                                                .border_color(palette.confirm)
+                                                .icon(Icon::new(IconName::Check).text_color(palette.confirm))
                                                 .accessibility_label(text(Key::SaveFilter, lang))
                                                 .on_click(window.listener_for(
                                                     app,
@@ -4696,24 +4750,10 @@ impl LogdApp {
                         let from = event.drag(cx).index;
                         let position = event.event.position;
                         move_filter_panel.update(cx, |panel, cx| {
-                            let preview = if event.bounds.contains(&position) {
-                                let filters = &move_filter_app.read(cx).filters;
-                                panel.row_bounds.iter().find(|(_, bounds)| bounds.contains(&position))
-                                    .and_then(|(index, bounds)| {
-                                        if *index == from { return panel.drag_preview.clone(); }
-                                        let group = filters.get(*index)?.group.trim().to_string();
-                                        let before = if position.y < bounds.center().y {
-                                            Some(*index)
-                                        } else {
-                                            next_filter_in_group(filters, *index, from)
-                                        };
-                                        Some(FilterDragPreview::Filter { from, before, group })
-                                    })
-                                    .or_else(|| panel.group_bounds.iter().find(|(_, bounds)| bounds.contains(&position))
-                                        .map(|(group, _)| FilterDragPreview::Filter { from, before: None, group: group.clone() }))
-                                    .or_else(|| panel.group_bounds.last().filter(|(_, bounds)| position.y >= bounds.bottom())
-                                        .map(|(group, _)| FilterDragPreview::Filter { from, before: None, group: group.clone() }))
-                            } else { None };
+                            let preview = event.bounds.contains(&position).then(|| {
+                                filter_drop_target(&move_filter_app.read(cx).filters, &panel.row_bounds,
+                                    &panel.group_bounds, from, position)
+                            }).flatten();
                             panel.set_drag_preview(preview, cx);
                         }).ok();
                     })
@@ -4728,16 +4768,18 @@ impl LogdApp {
                             panel.set_drag_preview(preview, cx);
                         }).ok();
                     })
-                    .on_drop(move |dragged: &DraggedFilter, _, cx| {
+                    .on_drop(move |dragged: &DraggedFilter, window, cx| {
+                        let from = dragged.index;
+                        let position = window.mouse_position();
                         let preview = drop_filter_panel.update(cx, |panel, cx| {
-                            let preview = panel.drag_preview.take();
-                            cx.notify();
+                            // Recheck the final pointer position against the unchanged layout.
+                            let preview = filter_drop_target(&drop_filter_app.read(cx).filters,
+                                &panel.row_bounds, &panel.group_bounds, from, position);
+                            panel.set_drag_preview(None, cx);
                             preview
                         }).ok().flatten();
                         if let Some(FilterDragPreview::Filter { from, before, group }) = preview {
-                            if from == dragged.index {
-                                drop_filter_app.update(cx, |app, cx| app.reorder_filter(from, before, &group, cx));
-                            }
+                            drop_filter_app.update(cx, |app, cx| app.reorder_filter(from, before, &group, cx));
                         }
                     })
                     .on_drop(move |dragged: &DraggedFilterGroup, window, cx| {
@@ -4772,10 +4814,14 @@ impl LogdApp {
                             let toggle_panel = filter_panel.clone();
                             let bounds_panel = filter_panel.clone();
                             let row_panel = filter_panel.clone();
-                            let preview_filter = matches!(&drag_preview, Some(FilterDragPreview::Filter { from, .. }) if indices.contains(from));
+                            let (dragged_row, insert_before) = match &drag_preview {
+                                Some(FilterDragPreview::Filter { from, before, .. }) => (Some(*from), *before),
+                                _ => (None, None),
+                            };
                             let preview_group = matches!(&drag_preview, Some(FilterDragPreview::Group { from, .. }) if from == &group_name);
                             let insertion = match &drag_preview {
                                 Some(FilterDragPreview::Group { target, after, .. }) if target == &group_name => Some(*after),
+                                Some(FilterDragPreview::Filter { before: None, group, .. }) if group == &group_name => Some(true),
                                 _ => None,
                             };
                             v_flex()
@@ -4842,7 +4888,8 @@ impl LogdApp {
                                                     &row_panel,
                                                     &filters[index],
                                                     index,
-                                                    preview_filter && matches!(&drag_preview, Some(FilterDragPreview::Filter { from, .. }) if *from == index),
+                                                    dragged_row == Some(index),
+                                                    insert_before == Some(index),
                                                     selected,
                                                     filter_counts.as_deref().and_then(|counts| {
                                                         counts.get(index).copied()
@@ -5421,22 +5468,13 @@ fn filter_groups(filters: &[FilterSpec]) -> Vec<(String, Vec<usize>)> {
     groups
 }
 
-fn preview_filter_groups(
+fn filter_groups_in_display_order(
     filters: &[FilterSpec],
     display_order: &[String],
-    preview: Option<&FilterDragPreview>,
 ) -> Vec<(String, Vec<usize>)> {
-    let mut groups = match preview {
-        Some(FilterDragPreview::Filter {
-            from,
-            before,
-            group,
-        }) => reordered_filter_indices(filters, *from, *before, group).map_or_else(
-            || filter_groups(filters),
-            |order| groups_in_order(filters, order, Some((*from, group))),
-        ),
-        _ => filter_groups(filters),
-    };
+    // The drag marker overlays this layout. Moving rows on hover would feed the
+    // new row bounds back into hit testing and make a stationary cursor flicker.
+    let mut groups = filter_groups(filters);
     let rank: std::collections::HashMap<_, _> = display_order
         .iter()
         .enumerate()
@@ -5446,23 +5484,44 @@ fn preview_filter_groups(
     groups
 }
 
-fn groups_in_order(
+fn filter_drop_target(
     filters: &[FilterSpec],
-    order: Vec<usize>,
-    moved: Option<(usize, &str)>,
-) -> Vec<(String, Vec<usize>)> {
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for index in order {
-        let name = match moved {
-            Some((from, group)) if index == from => group,
-            _ => filters[index].group.trim(),
-        };
-        if groups.last().is_none_or(|(last, _)| last != name) {
-            groups.push((name.to_string(), Vec::new()));
+    rows: &[(usize, Bounds<Pixels>)],
+    groups: &[(String, Bounds<Pixels>)],
+    from: usize,
+    position: Point<Pixels>,
+) -> Option<FilterDragPreview> {
+    filters.get(from)?;
+    if let Some(&(target, bounds)) = rows.iter().find(|(_, bounds)| bounds.contains(&position)) {
+        if target == from {
+            return None;
         }
-        groups.last_mut().unwrap().1.push(index);
+        let before = if position.y < bounds.center().y {
+            Some(target)
+        } else {
+            next_filter_in_group(filters, target, from)
+        };
+        return Some(FilterDragPreview::Filter {
+            from,
+            before,
+            group: filters.get(target)?.group.trim().to_owned(),
+        });
     }
-    groups
+    // A group header, a collapsed group, or the blank area below the list
+    // targets the end of that group. The caller clamps to the list viewport.
+    let (group, _) = groups
+        .iter()
+        .find(|(_, bounds)| bounds.contains(&position))
+        .or_else(|| {
+            groups
+                .last()
+                .filter(|(_, bounds)| position.y >= bounds.bottom())
+        })?;
+    Some(FilterDragPreview::Filter {
+        from,
+        before: None,
+        group: group.clone(),
+    })
 }
 
 fn reordered_filter_indices(
@@ -5547,7 +5606,8 @@ fn render_filter_row(
     panel: &WeakEntity<FilterPanel>,
     filter: &FilterSpec,
     index: usize,
-    preview: bool,
+    dragged: bool,
+    insert_before: bool,
     selected: Option<usize>,
     match_count: Option<u64>,
     match_count_pending: bool,
@@ -5573,6 +5633,7 @@ fn render_filter_row(
     let spans_only = filter.regex && !filter.regex_highlight.is_full_match();
     h_flex()
         .id(("filter-row", index))
+        .relative()
         .w_full()
         .min_w_0()
         .max_w_full()
@@ -5586,11 +5647,19 @@ fn render_filter_row(
         .px_2()
         .gap_2()
         .items_center()
-        .when(selected == Some(index), |row| row.bg(palette.selection))
-        .when(preview, |row| {
+        .when(selected == Some(index) || dragged, |row| {
             row.bg(palette.selection)
-                .border_1()
-                .border_color(palette.caret)
+        })
+        .when(insert_before, |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .h(px(2.))
+                    .bg(palette.tab_active_indicator),
+            )
         })
         .on_click(window.listener_for(&row_app, move |this, _, _, cx| {
             this.selected_filter = Some(index);
@@ -5866,6 +5935,7 @@ fn render_filter_row(
         )
         .context_menu(move |menu, window, _| {
             let edit_app = context_app.clone();
+            let copy_app = context_app.clone();
             let delete_app = context_app.clone();
             menu.item(PopupMenuItem::new(text(Key::EditFilter, lang)).on_click(
                 window.listener_for(&edit_app, move |this, _, window, cx| {
@@ -5873,6 +5943,14 @@ fn render_filter_row(
                     this.begin_edit_filter(window, cx);
                 }),
             ))
+            .item(
+                PopupMenuItem::new(text(Key::DuplicateFilter, lang)).on_click(window.listener_for(
+                    &copy_app,
+                    move |this, _, window, cx| {
+                        this.begin_filter_copy(index, window, cx);
+                    },
+                )),
+            )
             .item(
                 PopupMenuItem::new(text(Key::DeleteFilter, lang)).on_click(window.listener_for(
                     &delete_app,
@@ -6258,10 +6336,10 @@ mod tests {
     use crate::ui::dock::FilterDragPreview;
 
     use super::{
-        adjacent_search_match, filter_group_drop_target, filter_groups, filter_regex_error, group,
-        next_filter_in_group, parse_search_expression, preview_filter_groups,
-        reordered_filter_indices, reordered_group_names, search_tree_file_row_count,
-        SearchExpression,
+        adjacent_search_match, filter_drop_target, filter_group_drop_target, filter_groups,
+        filter_groups_in_display_order, filter_regex_error, group, next_filter_in_group,
+        parse_search_expression, reordered_filter_indices, reordered_group_names,
+        search_tree_file_row_count, SearchExpression,
     };
 
     #[test]
@@ -6321,7 +6399,7 @@ mod tests {
         let order = reordered_group_names(&groups, "Camera", "Network", true).unwrap();
         assert_eq!(order, ["Audio", "Network", "Camera"]);
         assert_eq!(
-            preview_filter_groups(&filters, &order, None),
+            filter_groups_in_display_order(&filters, &order),
             vec![
                 ("Audio".into(), vec![1, 4]),
                 ("Network".into(), vec![3]),
@@ -6382,46 +6460,73 @@ mod tests {
     }
 
     #[test]
-    fn filter_drag_preview_shifts_rows_without_changing_source() {
-        let filters = ["Camera", "Camera", "Audio"].map(|group| FilterSpec {
+    fn row_drag_keeps_hit_targets_in_place_until_drop() {
+        use gpui::{point, px, size, Bounds};
+        let bounds = |top, height| Bounds::new(point(px(0.), px(top)), size(px(200.), px(height)));
+        let filters = ["Camera", "Camera", "Audio", "Audio"].map(|group| FilterSpec {
             group: group.into(),
             ..Default::default()
         });
-        let preview = FilterDragPreview::Filter {
-            from: 0,
-            before: Some(2),
-            group: "Audio".into(),
-        };
+        let groups = [
+            ("Camera".into(), bounds(0., 110.)),
+            ("Audio".into(), bounds(110., 110.)),
+        ];
+        let rows = [
+            (0, bounds(30., 40.)),
+            (1, bounds(70., 40.)),
+            (2, bounds(140., 40.)),
+            (3, bounds(180., 40.)),
+        ];
+        let order = ["Camera".into(), "Audio".into()];
+        let target = |y| filter_drop_target(&filters, &rows, &groups, 0, point(px(20.), px(y)));
+        for _ in 0..3 {
+            assert_eq!(
+                target(145.),
+                Some(FilterDragPreview::Filter {
+                    from: 0,
+                    before: Some(2),
+                    group: "Audio".into()
+                })
+            );
+            assert_eq!(
+                filter_groups_in_display_order(&filters, &order),
+                vec![("Camera".into(), vec![0, 1]), ("Audio".into(), vec![2, 3])]
+            );
+        }
         assert_eq!(
-            preview_filter_groups(&filters, &[], Some(&preview)),
-            vec![("Camera".into(), vec![1]), ("Audio".into(), vec![0, 2])]
+            target(175.),
+            Some(FilterDragPreview::Filter {
+                from: 0,
+                before: Some(3),
+                group: "Audio".into()
+            })
         );
-        assert_eq!(filters[0].group, "Camera");
-        assert_eq!(
-            preview_filter_groups(&filters, &["Audio".into(), "Camera".into()], Some(&preview)),
-            vec![("Audio".into(), vec![0, 2]), ("Camera".into(), vec![1])]
-        );
+        assert_eq!(target(45.), None);
     }
 
     #[test]
-    fn group_hover_keeps_layout_stable_until_drop() {
-        let filters = ["Camera", "Audio", "Camera", "Network"].map(|group| FilterSpec {
+    fn row_drop_into_collapsed_group_or_at_list_end_appends_to_that_group() {
+        use gpui::{point, px, size, Bounds};
+        let bounds = |top, height| Bounds::new(point(px(0.), px(top)), size(px(200.), px(height)));
+        let filters = ["Camera", "Audio"].map(|group| FilterSpec {
             group: group.into(),
             ..Default::default()
         });
-        let preview = FilterDragPreview::Group {
-            from: "Camera".into(),
-            target: "Network".into(),
-            after: true,
-        };
-        assert_eq!(
-            preview_filter_groups(&filters, &[], Some(&preview)),
-            vec![
-                ("Camera".into(), vec![0, 2]),
-                ("Audio".into(), vec![1]),
-                ("Network".into(), vec![3]),
-            ]
-        );
+        let groups = [
+            ("Camera".into(), bounds(0., 70.)),
+            ("Audio".into(), bounds(70., 30.)),
+        ];
+        let rows = [(0, bounds(30., 40.))];
+        for y in [85., 120.] {
+            assert_eq!(
+                filter_drop_target(&filters, &rows, &groups, 0, point(px(20.), px(y))),
+                Some(FilterDragPreview::Filter {
+                    from: 0,
+                    before: None,
+                    group: "Audio".into()
+                })
+            );
+        }
     }
 
     #[test]
