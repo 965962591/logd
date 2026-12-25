@@ -3549,27 +3549,32 @@ mod tests {
     }
 
     #[test]
-    fn filter_navigation_includes_lines_without_a_capture_highlight() {
+    fn filter_navigation_includes_lines_without_a_selected_highlight() {
         let data = b"miss\nx=12 x=34\nx\nx=\n";
         let index = LineIndex::build_head(data, data.len() as u64);
-        let matcher = MatcherSet::new(
-            vec![FilterSpec {
-                text: r"x(?:=(\d*))?".into(),
-                regex: true,
-                regex_highlight: logd_core::RegexHighlight::CaptureIndex(1),
-                ..Default::default()
-            }],
-            logd_core::Encoding::Utf8,
-        )
-        .unwrap();
-        assert_eq!(
-            find_filter_match(data, &index, &matcher, 0, 1, true, false),
-            Some(2)
-        );
-        assert_eq!(
-            find_filter_match(data, &index, &matcher, 0, 3, false, false),
-            Some(2)
-        );
+        for regex_highlight in [
+            logd_core::RegexHighlight::CaptureIndex(1),
+            logd_core::RegexHighlight::from_numbers("1,3"),
+        ] {
+            let matcher = MatcherSet::new(
+                vec![FilterSpec {
+                    text: r"x(?:=(\d*))?".into(),
+                    regex: true,
+                    regex_highlight,
+                    ..Default::default()
+                }],
+                logd_core::Encoding::Utf8,
+            )
+            .unwrap();
+            assert_eq!(
+                find_filter_match(data, &index, &matcher, 0, 1, true, false),
+                Some(2)
+            );
+            assert_eq!(
+                find_filter_match(data, &index, &matcher, 0, 3, false, false),
+                Some(2)
+            );
+        }
     }
 
     #[test]

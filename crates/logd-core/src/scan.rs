@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_highlight_does_not_change_filter_counts_or_visibility() {
+    fn regex_highlight_targets_do_not_change_filter_counts_or_visibility() {
         use crate::RegexHighlight;
 
         let (data, idx) = build("x=1 x=2\nx\nx=\ny\nx noise\nother\n");
@@ -627,6 +627,7 @@ mod tests {
             RegexHighlight::FullMatch,
             RegexHighlight::CaptureIndex(1),
             RegexHighlight::from_group("1,2"),
+            RegexHighlight::from_numbers("1,3"),
         ] {
             let matcher = matcher(vec![
                 FilterSpec {

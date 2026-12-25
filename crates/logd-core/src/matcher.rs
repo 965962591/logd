@@ -13,6 +13,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::{Context, Result};
 use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 use crate::source::Encoding;
 
@@ -52,6 +53,7 @@ pub enum RegexHighlight {
     CaptureIndex(usize),
     CaptureName(String),
     CaptureGroups(Vec<String>),
+    MatchNumbers(Vec<String>),
 }
 
 impl RegexHighlight {
@@ -62,15 +64,7 @@ impl RegexHighlight {
         if value.is_empty() {
             return Self::FullMatch;
         }
-        let mut groups = Vec::new();
-        for field in value.split([',', '，']) {
-            let field = field.trim();
-            if field.is_empty() {
-                groups.push(String::new());
-            } else {
-                groups.extend(field.split_whitespace().map(str::to_owned));
-            }
-        }
+        let groups = split_selectors(value);
         match groups.as_slice() {
             [single] => single
                 .parse()
@@ -81,13 +75,19 @@ impl RegexHighlight {
         }
     }
 
-    /// Return the editor/config selector; blank represents the default target.
+    /// Parse numeric ordinals from an editor or config without scanning any logs.
+    /// Keep malformed input for validation on save; blank is invalid in this mode.
+    pub fn from_numbers(value: &str) -> Self {
+        Self::MatchNumbers(split_selectors(value))
+    }
+
+    /// Return the selector text for the editor or legacy config format.
     pub fn group(&self) -> String {
         match self {
             Self::FullMatch => String::new(),
             Self::CaptureIndex(index) => index.to_string(),
             Self::CaptureName(name) => name.clone(),
-            Self::CaptureGroups(groups) => groups.join(","),
+            Self::CaptureGroups(groups) | Self::MatchNumbers(groups) => groups.join(","),
         }
     }
 
@@ -102,6 +102,7 @@ impl RegexHighlight {
             Self::FullMatch => return Some(Vec::new()),
             Self::CaptureIndex(i) => vec![index(*i)?],
             Self::CaptureName(key) => vec![name(key)?],
+            Self::MatchNumbers(_) => return None,
             Self::CaptureGroups(groups) if groups.is_empty() => return None,
             Self::CaptureGroups(groups) => groups
                 .iter()
@@ -118,6 +119,50 @@ impl RegexHighlight {
         indices.dedup();
         Some(indices)
     }
+}
+
+fn split_selectors(value: &str) -> Vec<String> {
+    let mut selectors = Vec::new();
+    for field in value.split([',', '，']) {
+        let field = field.trim();
+        if field.is_empty() {
+            selectors.push(String::new());
+        } else {
+            selectors.extend(field.split_whitespace().map(str::to_owned));
+        }
+    }
+    selectors
+}
+
+fn number_indices(selectors: &[String]) -> Option<Vec<usize>> {
+    if selectors.is_empty() {
+        return None;
+    }
+    let mut indices = selectors
+        .iter()
+        .map(|key| {
+            key.parse::<usize>()
+                .ok()
+                .filter(|&i| i > 0 && key.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    indices.sort_unstable();
+    indices.dedup();
+    Some(indices)
+}
+
+// ASCII decimal numbers with optional sign, fraction (including .5) and exponent.
+// Scan raw bytes only within a complete regex match, so spans keep the same coordinates.
+static MATCH_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+        .expect("constant number pattern")
+});
+
+enum RegexPaint {
+    FullMatch,
+    Captures(Vec<usize>),
+    Numbers(&'static Regex, Vec<usize>),
+    Invalid,
 }
 
 /// Which imported log files a configured filter applies to.
@@ -194,13 +239,17 @@ impl FilterSpec {
     }
 
     /// Validate one draft on save, even if disabled. An invalid regex returns
-    /// its compile error; a missing selected group returns false. No log is scanned.
+    /// its compile error; invalid selectors return false. No log is scanned, so
+    /// a numeric ordinal that is absent from an individual match is not an error.
     pub fn validate_regex_highlight(&self) -> std::result::Result<bool, regex::Error> {
         if !self.regex {
             return Ok(true);
         }
         let regex = RegexBuilder::new(&self.regex_pattern()).build()?;
-        Ok(self.regex_highlight.capture_indices(&regex).is_some())
+        Ok(match &self.regex_highlight {
+            RegexHighlight::MatchNumbers(selectors) => number_indices(selectors).is_some(),
+            target => target.capture_indices(&regex).is_some(),
+        })
     }
 
     /// Number of numbered capture groups in the compiled pattern. Group 0 is
@@ -249,8 +298,8 @@ pub struct MatcherSet {
     ac_ci_ids: Vec<usize>,
     re_set: Option<RegexSet>,
     re_ids: Vec<usize>,
-    /// One compiled regex and its resolved group indices per rule, only used for visible rows.
-    re_each: Vec<(usize, Regex, Vec<usize>)>,
+    /// One compiled regex and resolved highlight target per rule, only used for visible rows.
+    re_each: Vec<(usize, Regex, RegexPaint)>,
     has_include: bool,
     has_exclude: bool,
 }
@@ -300,8 +349,19 @@ impl MatcherSet {
                 let one = RegexBuilder::new(&pat)
                     .build()
                     .with_context(|| format!("正则编译失败：{}", f.text))?;
-                let captures = f.regex_highlight.capture_indices(&one).unwrap_or_default();
-                re_each.push((i, one, captures));
+                let paint = match &f.regex_highlight {
+                    RegexHighlight::FullMatch => RegexPaint::FullMatch,
+                    RegexHighlight::MatchNumbers(selectors) => {
+                        number_indices(selectors).map_or(RegexPaint::Invalid, |indices| {
+                            // Compile the shared extractor before rendering any rows.
+                            RegexPaint::Numbers(&MATCH_NUMBER, indices)
+                        })
+                    }
+                    target => target
+                        .capture_indices(&one)
+                        .map_or(RegexPaint::Invalid, RegexPaint::Captures),
+                };
+                re_each.push((i, one, paint));
                 res.push(pat);
                 re_ids.push(i);
             } else {
@@ -526,29 +586,51 @@ impl MatcherSet {
             let hits = set.matches(line);
             if hits.matched_any() {
                 // re_each、re_ids、RegexSet 的模式三者同序，下标可以直接对上。
-                for (k, (f, re, captures)) in self.re_each.iter().enumerate() {
+                for (k, (f, re, paint)) in self.re_each.iter().enumerate() {
                     if !hits.matched(k) {
                         continue;
                     }
-                    // Full-pattern hits determine visibility even when the chosen group
-                    // is absent, empty, or invalid in a manually edited configuration.
+                    // Visibility is independent of whether the selected spans exist.
                     note(*f, None, spans);
                     let spec = &self.filters[*f];
                     if spec.excluding {
                         continue;
                     }
-                    if !captures.is_empty() {
-                        for matched in re.captures_iter(line) {
-                            for group in captures.iter().filter_map(|&index| matched.get(index)) {
-                                note(*f, Some((group.start(), group.end())), spans);
+                    match paint {
+                        RegexPaint::Captures(indices) => {
+                            for matched in re.captures_iter(line) {
+                                for group in indices.iter().filter_map(|&index| matched.get(index))
+                                {
+                                    note(*f, Some((group.start(), group.end())), spans);
+                                }
                             }
                         }
-                    } else if spec.regex_highlight.is_full_match()
-                        && spec.mode == HighlightMode::Field
-                    {
-                        for m in re.find_iter(line) {
-                            note(*f, Some((m.start(), m.end())), spans);
+                        RegexPaint::Numbers(extractor, indices) => {
+                            for matched in re.find_iter(line) {
+                                let start = matched.start();
+                                let mut numbers = extractor.find_iter(&line[start..matched.end()]);
+                                let mut previous = 0;
+                                for &index in indices {
+                                    // Sorted, unique, one-based ordinals. Stop after the last
+                                    // requested number or when this match runs out of numbers.
+                                    let Some(number) = numbers.nth(index - previous - 1) else {
+                                        break;
+                                    };
+                                    note(
+                                        *f,
+                                        Some((start + number.start(), start + number.end())),
+                                        spans,
+                                    );
+                                    previous = index;
+                                }
+                            }
                         }
+                        RegexPaint::FullMatch if spec.mode == HighlightMode::Field => {
+                            for m in re.find_iter(line) {
+                                note(*f, Some((m.start(), m.end())), spans);
+                            }
+                        }
+                        RegexPaint::FullMatch | RegexPaint::Invalid => {}
                     }
                 }
             }
@@ -800,6 +882,78 @@ mod tests {
         };
         assert_eq!(rule.regex_capture_count().unwrap(), 1);
         assert!(!rule.validate_regex_highlight().unwrap());
+    }
+
+    #[test]
+    fn match_numbers_need_no_groups_and_only_paint_within_each_match() {
+        let line = "前缀 99 CWV/CWR/CWS:576/577/520 CWV/CWR/CWS:521/578/1000 EvIdx:1349 520";
+        for selector in ["1,3", "1 3", "1，3", "3,1 1"] {
+            let rule = FilterSpec {
+                regex: true,
+                regex_highlight: RegexHighlight::from_numbers(selector),
+                ..lit(r"CWV/CWR/CWS:\d+/\d+/\d+")
+            };
+            assert_eq!(rule.regex_capture_count().unwrap(), 0);
+            assert!(rule.validate_regex_highlight().unwrap(), "{selector}");
+            let mut spans = Vec::new();
+            let verdict = set(vec![rule]).analyze(line.as_bytes(), &mut spans);
+            assert!(verdict.visible);
+            assert_eq!(verdict.line_filter, None);
+            let highlighted: Vec<_> = spans.iter().map(|s| &line[s.start..s.end]).collect();
+            assert_eq!(highlighted, ["576", "520", "521", "1000"], "{selector}");
+            assert_eq!(spans[1].start, line.find("520").unwrap());
+        }
+    }
+
+    #[test]
+    fn match_numbers_include_sign_fraction_and_exponent_and_skip_missing_positions() {
+        let rule = FilterSpec {
+            regex: true,
+            regex_highlight: RegexHighlight::from_numbers("1,3,99"),
+            ..lit(r"x=[^ ]*")
+        };
+        let line = "x=-12/+3.5/-0.56e-7 x=+.4E+2 x= x=8/2/1000";
+        assert!(rule.validate_regex_highlight().unwrap());
+        let mut spans = Vec::new();
+        let matcher = set(vec![rule]);
+        assert!(matcher.analyze(line.as_bytes(), &mut spans).visible);
+        let highlighted: Vec<_> = spans.iter().map(|s| &line[s.start..s.end]).collect();
+        assert_eq!(highlighted, ["-12", "-0.56e-7", "+.4E+2", "8", "1000"]);
+        assert!(matcher.analyze(b"x=", &mut spans).visible);
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn match_numbers_validate_only_positive_ordinals_and_do_not_fall_back() {
+        for selector in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            "1,",
+            "1,,3",
+            "1, name",
+            "1.3",
+            "184467440737095516160",
+        ] {
+            let rule = FilterSpec {
+                enabled: false,
+                regex: true,
+                regex_highlight: RegexHighlight::from_numbers(selector),
+                ..lit(r"x=\d+")
+            };
+            assert!(!rule.validate_regex_highlight().unwrap(), "{selector}");
+            let mut spans = Vec::new();
+            assert!(
+                set(vec![FilterSpec {
+                    enabled: true,
+                    ..rule
+                }])
+                .analyze(b"x=12", &mut spans)
+                .visible
+            );
+            assert!(spans.is_empty(), "{selector}");
+        }
     }
 
     #[test]

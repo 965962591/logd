@@ -146,8 +146,12 @@ impl TatFile {
             if f.mode != HighlightMode::default() {
                 attr(&mut s, "logd_mode", f.mode.as_str());
             }
-            if !f.regex_highlight.is_full_match() {
-                attr(&mut s, "logd_regex_group", &f.regex_highlight.group());
+            match &f.regex_highlight {
+                RegexHighlight::FullMatch => {}
+                target @ RegexHighlight::MatchNumbers(_) => {
+                    attr(&mut s, "logd_regex_numbers", &target.group());
+                }
+                target => attr(&mut s, "logd_regex_group", &target.group()),
             }
             if f.bold {
                 attr(&mut s, "logd_bold", "y");
@@ -202,6 +206,7 @@ fn parse_filter(attrs: &[(String, String)]) -> FilterSpec {
         enabled: false,
         ..Default::default()
     };
+    let mut numbers = None;
     for (k, v) in attrs {
         match k.as_str() {
             "enabled" => f.enabled = parse_bool(v),
@@ -215,6 +220,7 @@ fn parse_filter(attrs: &[(String, String)]) -> FilterSpec {
             "text" => f.text = v.clone(),
             "logd_mode" => f.mode = HighlightMode::parse(v),
             "logd_regex_group" => f.regex_highlight = RegexHighlight::from_group(v),
+            "logd_regex_numbers" => numbers = Some(RegexHighlight::from_numbers(v)),
             "logd_bold" => f.bold = parse_bool(v),
             "logd_italic" => f.italic = parse_bool(v),
             "logd_font_size" => f.font_size = v.trim().parse().ok(),
@@ -227,6 +233,9 @@ fn parse_filter(attrs: &[(String, String)]) -> FilterSpec {
             }
             _ => f.extra.push((k.clone(), v.clone())),
         }
+    }
+    if let Some(target) = numbers {
+        f.regex_highlight = target;
     }
     f
 }
@@ -345,6 +354,7 @@ mod tests {
             RegexHighlight::CaptureIndex(1),
             RegexHighlight::CaptureName("value".into()),
             RegexHighlight::from_group("1 3"),
+            RegexHighlight::from_numbers("1 3"),
         ]) {
             filter.regex = true;
             filter.text = r"x=(?<value>\d+)/(\d+)/(\d+)".into();
@@ -354,6 +364,7 @@ mod tests {
         assert!(xml.contains("logd_regex_group=\"1\""));
         assert!(xml.contains("logd_regex_group=\"value\""));
         assert!(xml.contains("logd_regex_group=\"1,3\""));
+        assert!(xml.contains("logd_regex_numbers=\"1,3\""));
         assert_eq!(file, TatFile::parse(xml.as_bytes()).unwrap());
     }
 

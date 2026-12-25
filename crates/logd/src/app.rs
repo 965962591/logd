@@ -418,6 +418,8 @@ pub struct LogdApp {
     search_navigation: Option<(PathBuf, u64)>,
     filter_text: Entity<InputState>,
     filter_capture_group: Entity<InputState>,
+    filter_number_ordinals: Entity<InputState>,
+    filter_highlight_numbers: bool,
     filter_regex: bool,
     filter_editor_error: Option<String>,
     filter_description: Entity<InputState>,
@@ -470,6 +472,10 @@ impl LogdApp {
         let filter_capture_group = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(text(Key::FilterCaptureGroupPlaceholder, language))
+        });
+        let filter_number_ordinals = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(text(Key::FilterNumberOrdinalsPlaceholder, language))
         });
         let filter_description = cx.new(|cx| {
             InputState::new(window, cx)
@@ -554,7 +560,7 @@ impl LogdApp {
             .detach();
         cx.subscribe(&filter_back, |_, _, _: &ColorPickerEvent, cx| cx.notify())
             .detach();
-        for input in [&filter_text, &filter_capture_group] {
+        for input in [&filter_text, &filter_capture_group, &filter_number_ordinals] {
             cx.subscribe_in(input, window, |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.commit_filter(window, cx);
@@ -698,6 +704,8 @@ impl LogdApp {
             search_navigation: None,
             filter_text,
             filter_capture_group,
+            filter_number_ordinals,
+            filter_highlight_numbers: false,
             filter_regex: false,
             filter_editor_error: None,
             filter_description,
@@ -1757,8 +1765,11 @@ impl LogdApp {
         self.filter_editor_open = true;
         self.editing_filter = None;
         self.filter_regex = false;
+        self.filter_highlight_numbers = false;
         self.filter_editor_error = None;
         self.filter_capture_group
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.filter_number_ordinals
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.filter_text
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1867,9 +1878,18 @@ impl LogdApp {
         self.editing_filter = Some(index);
         self.filter_regex = filter.regex;
         self.filter_editor_error = None;
-        self.filter_capture_group.update(cx, |state, cx| {
-            state.set_value(filter.regex_highlight.group(), window, cx)
-        });
+        self.filter_highlight_numbers =
+            matches!(filter.regex_highlight, RegexHighlight::MatchNumbers(_));
+        let selector = filter.regex_highlight.group();
+        let (groups, numbers) = if self.filter_highlight_numbers {
+            ("", selector.as_str())
+        } else {
+            (selector.as_str(), "")
+        };
+        self.filter_capture_group
+            .update(cx, |state, cx| state.set_value(groups, window, cx));
+        self.filter_number_ordinals
+            .update(cx, |state, cx| state.set_value(numbers, window, cx));
         self.filter_text
             .update(cx, |state, cx| state.set_value(filter.text, window, cx));
         self.filter_description.update(cx, |state, cx| {
@@ -1906,10 +1926,12 @@ impl LogdApp {
             bold: self.filter_bold,
             font_size: self.filter_font_size,
             regex: self.filter_regex,
-            regex_highlight: if self.filter_regex {
-                RegexHighlight::from_group(&self.filter_capture_group.read(cx).value())
-            } else {
+            regex_highlight: if !self.filter_regex {
                 RegexHighlight::default()
+            } else if self.filter_highlight_numbers {
+                RegexHighlight::from_numbers(&self.filter_number_ordinals.read(cx).value())
+            } else {
+                RegexHighlight::from_group(&self.filter_capture_group.read(cx).value())
             },
             ..editing.map_or_else(
                 || FilterSpec {
@@ -4324,6 +4346,8 @@ impl LogdApp {
             editor_open,
             editor_text,
             editor_capture_group,
+            editor_number_ordinals,
+            editor_highlight_numbers,
             editor_regex,
             editor_error,
             editor_description,
@@ -4348,6 +4372,8 @@ impl LogdApp {
                 state.filter_editor_open,
                 state.filter_text.clone(),
                 state.filter_capture_group.clone(),
+                state.filter_number_ordinals.clone(),
+                state.filter_highlight_numbers,
                 state.filter_regex,
                 state.filter_editor_error.clone(),
                 state.filter_description.clone(),
@@ -4413,10 +4439,32 @@ impl LogdApp {
                                 })),
                         )
                         .when(editor_regex, |form| {
+                            let selector = if editor_highlight_numbers {
+                                &editor_number_ordinals
+                            } else {
+                                &editor_capture_group
+                            };
                             form.child(
-                                v_flex().gap_1()
+                                v_flex()
+                                    .gap_1()
                                     .child(text(Key::FilterHighlightRange, lang))
-                                    .child(Input::new(&editor_capture_group).small()),
+                                    .child(h_flex().gap_1().flex_wrap().children(
+                                        [(false, Key::FilterHighlightCapture), (true, Key::FilterHighlightNumbers)]
+                                            .into_iter()
+                                            .map(|(numbers, label)| {
+                                                Button::new(("filter-highlight-target", usize::from(numbers)))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label(text(label, lang))
+                                                    .selected(numbers == editor_highlight_numbers)
+                                                    .on_click(window.listener_for(app, move |this, _, _, cx| {
+                                                        this.filter_highlight_numbers = numbers;
+                                                        this.filter_editor_error = None;
+                                                        cx.notify();
+                                                    }))
+                                            }),
+                                    ))
+                                    .child(Input::new(selector).small()),
                             )
                         })
                         .when_some(editor_error, |form, error| {
@@ -5345,6 +5393,9 @@ fn filter_group_drop_target<'a>(
 fn filter_regex_error(rule: &FilterSpec, lang: Language) -> Option<String> {
     match rule.validate_regex_highlight() {
         Ok(true) => None,
+        Ok(false) if matches!(rule.regex_highlight, RegexHighlight::MatchNumbers(_)) => {
+            Some(text(Key::FilterNumberOrdinalsInvalid, lang).to_string())
+        }
         Ok(false) => {
             let count = rule.regex_capture_count().unwrap_or(0) as u64;
             Some(format!(
@@ -5519,7 +5570,7 @@ fn render_filter_row(
     let context_app = app.clone();
     let bounds_panel = panel.clone();
     let can_navigate = filter.is_active() && match_count.is_none_or(|count| count > 0);
-    let capture_only = filter.regex && !filter.regex_highlight.is_full_match();
+    let spans_only = filter.regex && !filter.regex_highlight.is_full_match();
     h_flex()
         .id(("filter-row", index))
         .w_full()
@@ -5602,10 +5653,18 @@ fn render_filter_row(
                 ))
                 .child(control_tooltip(
                     ("filter-mode-tooltip", index),
-                    if capture_only {
+                    if spans_only {
                         format!(
                             "{}: {}",
-                            text(Key::FilterHighlightRange, lang),
+                            text(
+                                if matches!(filter.regex_highlight, RegexHighlight::MatchNumbers(_))
+                                {
+                                    Key::FilterHighlightNumbers
+                                } else {
+                                    Key::FilterHighlightCapture
+                                },
+                                lang,
+                            ),
                             filter.regex_highlight.group()
                         )
                     } else {
@@ -5618,10 +5677,10 @@ fn render_filter_row(
                         .child(
                             Button::new(("filter-mode", index))
                                 .icon(IconName::GalleryVerticalEnd)
-                                .disabled(capture_only)
-                                .selected(!capture_only && filter.mode == HighlightMode::Line)
+                                .disabled(spans_only)
+                                .selected(!spans_only && filter.mode == HighlightMode::Line)
                                 .when(
-                                    !capture_only && filter.mode == HighlightMode::Line,
+                                    !spans_only && filter.mode == HighlightMode::Line,
                                     |button| button.primary(),
                                 )
                                 .accessibility_label(text(Key::FilterHighlightLine, lang))
@@ -6193,16 +6252,36 @@ pub fn run(initial: Vec<PathBuf>) {
 mod tests {
     use std::sync::Arc;
 
-    use logd_core::FilterSpec;
+    use logd_core::{FilterSpec, RegexHighlight};
 
+    use crate::i18n::{text, Key, Language};
     use crate::ui::dock::FilterDragPreview;
 
     use super::{
-        adjacent_search_match, filter_group_drop_target, filter_groups, group,
+        adjacent_search_match, filter_group_drop_target, filter_groups, filter_regex_error, group,
         next_filter_in_group, parse_search_expression, preview_filter_groups,
         reordered_filter_indices, reordered_group_names, search_tree_file_row_count,
         SearchExpression,
     };
+
+    #[test]
+    fn number_ordinals_show_a_mode_specific_editor_error() {
+        let mut rule = FilterSpec {
+            regex: true,
+            text: r"x=\d+/\d+/\d+".into(),
+            regex_highlight: RegexHighlight::from_numbers("1 3"),
+            ..Default::default()
+        };
+        for lang in [Language::ZhCn, Language::EnUs] {
+            assert!(filter_regex_error(&rule, lang).is_none());
+            rule.regex_highlight = RegexHighlight::from_numbers("0,3");
+            assert_eq!(
+                filter_regex_error(&rule, lang).as_deref(),
+                Some(text(Key::FilterNumberOrdinalsInvalid, lang))
+            );
+            rule.regex_highlight = RegexHighlight::from_numbers("1,3");
+        }
+    }
 
     #[test]
     fn filter_groups_follow_first_occurrence_and_keep_filter_order() {

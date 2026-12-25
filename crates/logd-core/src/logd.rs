@@ -117,6 +117,7 @@ mod tests {
                 RegexHighlight::CaptureIndex(1),
                 RegexHighlight::CaptureName("value".into()),
                 RegexHighlight::from_group("1 3"),
+                RegexHighlight::from_numbers("1 3"),
             ]
             .into_iter()
             .map(|target| FilterSpec {

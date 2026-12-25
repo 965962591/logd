@@ -1542,6 +1542,37 @@ mod tests {
     }
 
     #[test]
+    fn regex_number_highlights_reuse_matches_and_follow_display_offsets() {
+        let mut d = doc_from("\u{feff}中文 x=20/30/40 x=50 尾部 40\r\n", 18., 100.);
+        let mut rule = FilterSpec {
+            text: r"x=\d+(?:/\d+/\d+)?".into(),
+            regex: true,
+            mode: HighlightMode::Field,
+            ..Default::default()
+        };
+        set_filter(&mut d, rule.clone());
+        let matches = Arc::new(vec![0]);
+        d.set_matches(Some(matches.clone()));
+
+        rule.regex_highlight = RegexHighlight::from_numbers("1 3");
+        assert!(d.update_regex_highlights(Arc::new(
+            MatcherSet::new(vec![rule], Encoding::Utf8).unwrap()
+        )));
+        let retained_matches = d.matched_lines().unwrap();
+        assert!(Arc::ptr_eq(&matches, &retained_matches));
+        let rows = d.rows();
+        let row = &rows[0];
+        assert!(row.text.starts_with("中文"));
+        let highlighted: Vec<_> = row
+            .spans
+            .iter()
+            .map(|s| &row.text[s.start..s.end])
+            .collect();
+        assert_eq!(highlighted, ["20", "40", "50"]);
+        assert_eq!(row.spans[1].start, row.text.find("40").unwrap());
+    }
+
+    #[test]
     fn search_highlights_are_separate_from_filter_highlights() {
         let mut d = sample();
         set_filter(
