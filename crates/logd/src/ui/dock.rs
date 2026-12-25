@@ -22,7 +22,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ElementExt as _, Icon, IconName, Sizable as _};
 
 use crate::app::{LogdApp, MarkedLogLine};
 use crate::i18n::{text, Key, Language};
@@ -32,6 +32,8 @@ use crate::theme;
 #[path = "log_templates.rs"]
 mod log_templates;
 pub use log_templates::LogTemplatesPanel;
+#[path = "dock_proportions.rs"]
+mod proportions;
 
 pub const WORKSPACE_PANEL: &str = "logd.workspace";
 pub const FILTER_PANEL: &str = "logd.filters";
@@ -58,8 +60,11 @@ pub fn logd_dock_area(
     let area = cx.new(|cx| {
         let skin = DockSkin::new(cx);
         component_skin = Some(skin.clone());
-        DockArea::new(id, version, window, cx)
-            .with_renderer(Rc::new(LogdDockSkin { inner: skin, app }))
+        DockArea::new(id, version, window, cx).with_renderer(Rc::new(LogdDockSkin {
+            inner: skin,
+            app,
+            proportions: Rc::new(proportions::DockProportions::new(cx.weak_entity())),
+        }))
     });
     (
         area,
@@ -70,11 +75,17 @@ pub fn logd_dock_area(
 struct LogdDockSkin {
     inner: Rc<DockSkin>,
     app: WeakEntity<LogdApp>,
+    proportions: Rc<proportions::DockProportions>,
 }
 
 impl DockAreaRenderer for LogdDockSkin {
     fn frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
-        self.inner.frame(window, cx)
+        let proportions = self.proportions.clone();
+        self.inner
+            .frame(window, cx)
+            .on_prepaint(move |bounds, window, cx| {
+                proportions.measure_area(bounds.size, window, cx);
+            })
     }
 
     fn split_frame(
@@ -84,7 +95,12 @@ impl DockAreaRenderer for LogdDockSkin {
         window: &mut Window,
         cx: &mut App,
     ) -> Stateful<Div> {
-        self.inner.split_frame(node, axis, window, cx)
+        let proportions = self.proportions.clone();
+        self.inner
+            .split_frame(node, axis, window, cx)
+            .on_prepaint(move |bounds, window, cx| {
+                proportions.measure_split(node, bounds.size.along(axis), window, cx);
+            })
     }
 
     fn center_frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
