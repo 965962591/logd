@@ -170,7 +170,7 @@ flowchart TD
 
 ### 构建环境
 
-- 安装 rustup。`rust-toolchain.toml` 为本地和 CI 统一固定 Rust `1.100.0`（GPUI `0.3.0` 发布提交使用的稳定工具链）；项目自身仍使用 Rust 2021。
+- 安装 rustup。本地和发布 CI 统一使用 `rust-toolchain.toml` 固定的 `nightly`；在仓库根目录直接执行 `cargo run -p logd`，无需设置全局默认工具链。项目仍使用 Rust 2021。
 - Windows 使用 MSVC Rust 工具链，安装 Visual Studio Build Tools 的「使用 C++ 的桌面开发」和 Windows SDK。macOS 安装 Xcode Command Line Tools，可执行 `xcode-select --install`。
 - UI 依赖来自 crates.io：[GPUI Kit](https://github.com/longbridge/gpui-kit) `1.0.0` 配套使用 [独立 GPUI 仓库](https://github.com/zed-industries/gpui) 发布的 `gpui` 和 `gpui_platform` `0.3.0`。以后只更新根 `Cargo.toml` 的 `gpui-kit` 版本，再用 `cargo check -p logd` 刷新 `Cargo.lock`；用 `cargo tree --locked -p logd -i gpui` 确认只有一套 GPUI 核心类型，不单独覆盖平台或组件包版本。
 

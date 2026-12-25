@@ -132,7 +132,9 @@ pub struct MatcherSet {
 - **必须用 `find_overlapping_iter` + `MatchKind::Standard`**：非重叠的 leftmost 语义会漏，
   比如模式 `abc` 与 `bcd` 在 `abcd` 中只会命中前者，导致可见性判断出错
 - `regex::bytes::RegexSet::matches()` 给出「哪些模式命中」（不给 span），
-  span 由 `re_each[i].find_iter()` 单独取——只在渲染 ~60 行时调用，成本无所谓
+  字段范围只在渲染可见行时从预编译规则读取：默认用 `find_iter()`，指定捕获组时用 `captures_iter()`。
+  捕获组只控制着色；未参与或为空时不着色。过滤、按行计数和导航仍以完整正则命中为准。
+  匹配产生的原始字节范围通过 `render.rs` 的现有解码和裁剪流程转换为显示文本坐标。
 - 两个入口：
   - `is_visible(line) -> bool`：筛选扫描用。**无 exclude 过滤器时首次命中即早退**
   - `analyze(line, &mut spans) -> Verdict`：只对可见行调用，同时给出行级样式和字段 span
@@ -212,6 +214,7 @@ XmlSerializer 报错。普通属性名任何宽容解析器都会忽略。
 ```
 
 - 读：`logd_mode` 缺省 → `line`；`logd_bold` / `logd_italic` 缺省 → `n`
+- `logd_regex_group` 可填写从 `1` 开始的编号或组名，多组用逗号或空格分隔（如 `1,3` 或 `1 3`）；缺省沿用 `logd_mode`，选择捕获组时只为这些组着色。
 - 写：UTF-8 BOM + 2 空格缩进 + 自闭合标签（与 `ae_log_rafe.tat`、`展锐ae.tat` 一致）
 - `showOnlyFilteredLines` 双向映射到「仅显示筛选结果」开关
 - 颜色 `foreColor` / `backColor` 是**无 `#` 的 6 位 hex RGB** → `gpui::rgb(0x......)`

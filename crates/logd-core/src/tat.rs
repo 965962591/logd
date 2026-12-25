@@ -16,7 +16,7 @@ use anyhow::{anyhow, Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use crate::matcher::{FilterScope, FilterSpec, HighlightMode};
+use crate::matcher::{FilterScope, FilterSpec, HighlightMode, RegexHighlight};
 
 const ROOT: &str = "TextAnalysisTool.NET";
 const DEFAULT_VERSION: &str = "2020-12-17";
@@ -146,6 +146,9 @@ impl TatFile {
             if f.mode != HighlightMode::default() {
                 attr(&mut s, "logd_mode", f.mode.as_str());
             }
+            if !f.regex_highlight.is_full_match() {
+                attr(&mut s, "logd_regex_group", &f.regex_highlight.group());
+            }
             if f.bold {
                 attr(&mut s, "logd_bold", "y");
             }
@@ -211,6 +214,7 @@ fn parse_filter(attrs: &[(String, String)]) -> FilterSpec {
             "regex" => f.regex = parse_bool(v),
             "text" => f.text = v.clone(),
             "logd_mode" => f.mode = HighlightMode::parse(v),
+            "logd_regex_group" => f.regex_highlight = RegexHighlight::from_group(v),
             "logd_bold" => f.bold = parse_bool(v),
             "logd_italic" => f.italic = parse_bool(v),
             "logd_font_size" => f.font_size = v.trim().parse().ok(),
@@ -283,6 +287,7 @@ mod tests {
         assert!(!f.case_sensitive);
         // 没有 logd_ 属性时应落到缺省的行模式
         assert_eq!(f.mode, HighlightMode::Line);
+        assert_eq!(f.regex_highlight, RegexHighlight::FullMatch);
 
         // 同时带前景和背景的那条
         let f = t.filters.iter().find(|f| f.text == "AEtable").unwrap();
@@ -331,6 +336,25 @@ mod tests {
 
         let back = TatFile::parse(xml.as_bytes()).unwrap();
         assert_eq!(t, back);
+    }
+
+    #[test]
+    fn regex_highlight_targets_round_trip_through_tat() {
+        let mut file = TatFile::parse(AE_LOG).unwrap();
+        for (filter, target) in file.filters.iter_mut().zip([
+            RegexHighlight::CaptureIndex(1),
+            RegexHighlight::CaptureName("value".into()),
+            RegexHighlight::from_group("1 3"),
+        ]) {
+            filter.regex = true;
+            filter.text = r"x=(?<value>\d+)/(\d+)/(\d+)".into();
+            filter.regex_highlight = target;
+        }
+        let xml = file.to_xml();
+        assert!(xml.contains("logd_regex_group=\"1\""));
+        assert!(xml.contains("logd_regex_group=\"value\""));
+        assert!(xml.contains("logd_regex_group=\"1,3\""));
+        assert_eq!(file, TatFile::parse(xml.as_bytes()).unwrap());
     }
 
     #[test]

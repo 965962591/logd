@@ -356,6 +356,16 @@ impl Document {
         self.restore_view_anchor(keep);
     }
 
+    /// Swap only the render target on the owning thread. Existing hit lists and
+    /// viewport state are kept; return false without changes for non-target edits.
+    pub fn update_regex_highlights(&mut self, matcher: Arc<MatcherSet>) -> bool {
+        if !self.matcher.only_regex_highlight_changed(&matcher) {
+            return false;
+        }
+        self.matcher = matcher;
+        true
+    }
+
     pub fn set_matches(&mut self, matches: Option<Arc<Vec<u64>>>) {
         let keep = self.view_anchor();
         self.matches = matches.clone();
@@ -887,7 +897,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matcher::{FilterSpec, HighlightMode};
+    use crate::matcher::{FilterSpec, HighlightMode, RegexHighlight};
     use crate::progress::Progress;
     use crate::source::Encoding;
 
@@ -1489,6 +1499,46 @@ mod tests {
             "TARGET"
         );
         assert!(rows[1].spans.is_empty(), "span 不该串到下一行");
+    }
+
+    #[test]
+    fn regex_capture_highlights_only_target_values_in_display_text() {
+        let text = "\u{feff}曝光 AVGY/AVGYF/CWV/CWR/CWS:576/576/520 EvIdx:1349 尾部 520\r\n中文 CWV/CWR/CWS:576/576/521 CWV/CWR/CWS:576/576/1000\n";
+        let mut d = doc_from(text, 18., 100.);
+        let mut rule = FilterSpec {
+            text: r"CWV/CWR/CWS:\d+/\d+/(\d+)".into(),
+            regex: true,
+            mode: HighlightMode::Field,
+            ..Default::default()
+        };
+        set_filter(&mut d, rule.clone());
+        d.set_matches(Some(Arc::new(vec![0, 1])));
+        let mut rows = d.rows();
+        let full = rows[0].spans[0];
+        assert_eq!(
+            &rows[0].text[full.start..full.end],
+            "CWV/CWR/CWS:576/576/520"
+        );
+
+        rule.regex_highlight = RegexHighlight::CaptureIndex(1);
+        assert!(d.update_regex_highlights(Arc::new(
+            MatcherSet::new(vec![rule], Encoding::Utf8).unwrap()
+        )));
+        assert_eq!(d.matched_lines().unwrap().as_ref(), &[0, 1]);
+        rows = d.rows();
+        let first = &rows[0];
+        assert!(first.text.starts_with("曝光"));
+        assert_eq!(first.spans.len(), 1);
+        assert_eq!(first.spans[0].start, first.text.find("520").unwrap());
+        assert_ne!(first.spans[0].start, first.text.rfind("520").unwrap());
+        assert_eq!(&first.text[first.spans[0].start..first.spans[0].end], "520");
+        let second = &rows[1];
+        let ranges: Vec<_> = second
+            .spans
+            .iter()
+            .map(|s| &second.text[s.start..s.end])
+            .collect();
+        assert_eq!(ranges, ["521", "1000"]);
     }
 
     #[test]

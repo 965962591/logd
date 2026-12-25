@@ -749,11 +749,28 @@ impl LogView {
     /// 换一套过滤器。非活动标签页可以先 [`mark_dirty`]，切过去时再调这个。
     pub fn apply_filters(&mut self, filters: Vec<FilterSpec>, cx: &mut Context<Self>) {
         self.dirty = false;
+        let matcher = match MatcherSet::new(filters, self.doc.encoding()) {
+            Ok(matcher) => Arc::new(matcher),
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.error = None;
+        // Visible spans come from the current matcher each frame. In-flight scan
+        // and navigation jobs only return full-pattern hits, so their results
+        // are still valid for a paint-target-only edit and contain no old spans.
+        if self.doc.update_regex_highlights(matcher.clone()) {
+            cx.notify();
+            return;
+        }
         self.invalidate_filter_navigation_task();
         self.last_filter_navigation = None;
         self.filter_match_counts = None;
         self.multi_file_filter_mask = Arc::new(
-            filters
+            matcher
+                .filters()
                 .iter()
                 .map(|filter| {
                     filter.is_active() && filter.scope == logd_core::FilterScope::AllFiles
@@ -761,22 +778,13 @@ impl LogView {
                 .collect(),
         );
         self.multi_file_filter_matches = None;
-        match MatcherSet::new(filters, self.doc.encoding()) {
-            Ok(m) => {
-                self.error = None;
-                self.selecting = false;
-                self.text_selecting = false;
-                self.doc.set_matcher(Arc::new(m));
-                // Keep completed search hits visible while the independent
-                // configured-filter scan catches up.
-                self.refresh_display_matches();
-                self.start_scan(cx);
-            }
-            Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                cx.notify();
-            }
-        }
+        self.selecting = false;
+        self.text_selecting = false;
+        self.doc.set_matcher(matcher);
+        // Keep completed search hits visible while the independent
+        // configured-filter scan catches up.
+        self.refresh_display_matches();
+        self.start_scan(cx);
     }
 
     pub fn set_show_only_filtered(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -2119,7 +2127,17 @@ impl LogView {
                     continue;
                 };
                 let style = HighlightStyle {
-                    color: filter.fore.map(|color| Hsla::from(theme::c(color))),
+                    color: filter
+                        .fore
+                        .map(|color| Hsla::from(theme::c(color)))
+                        .or_else(|| {
+                            (filter.regex
+                                && !filter.regex_highlight.is_full_match()
+                                && filter.back.is_none()
+                                && !filter.bold
+                                && !filter.italic)
+                                .then_some(palette.search_foreground)
+                        }),
                     background_color: filter.back.map(|color| Hsla::from(theme::c(color))),
                     font_weight: filter.bold.then_some(FontWeight::BOLD),
                     font_style: filter.italic.then_some(FontStyle::Italic),
@@ -3527,6 +3545,30 @@ mod tests {
         assert_eq!(
             find_filter_match(data, &index, &matcher, 0, 1, true, true),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn filter_navigation_includes_lines_without_a_capture_highlight() {
+        let data = b"miss\nx=12 x=34\nx\nx=\n";
+        let index = LineIndex::build_head(data, data.len() as u64);
+        let matcher = MatcherSet::new(
+            vec![FilterSpec {
+                text: r"x(?:=(\d*))?".into(),
+                regex: true,
+                regex_highlight: logd_core::RegexHighlight::CaptureIndex(1),
+                ..Default::default()
+            }],
+            logd_core::Encoding::Utf8,
+        )
+        .unwrap();
+        assert_eq!(
+            find_filter_match(data, &index, &matcher, 0, 1, true, false),
+            Some(2)
+        );
+        assert_eq!(
+            find_filter_match(data, &index, &matcher, 0, 3, false, false),
+            Some(2)
         );
     }
 

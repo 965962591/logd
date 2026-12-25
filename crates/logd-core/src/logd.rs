@@ -81,7 +81,7 @@ impl From<LogdFile> for TatFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matcher::FilterSpec;
+    use crate::matcher::RegexHighlight;
 
     #[test]
     fn round_trip_preserves_filter_styles() {
@@ -106,5 +106,28 @@ mod tests {
         assert_eq!(file.filters[0].font_size, None);
         assert!(!file.filters[0].bold);
         assert!(file.filters[0].group.is_empty());
+        assert_eq!(file.filters[0].regex_highlight, RegexHighlight::FullMatch);
+        assert!(!file.to_json().contains("regex_highlight"));
+    }
+
+    #[test]
+    fn regex_highlight_targets_round_trip_through_logd() {
+        let file = LogdFile {
+            filters: [
+                RegexHighlight::CaptureIndex(1),
+                RegexHighlight::CaptureName("value".into()),
+                RegexHighlight::from_group("1 3"),
+            ]
+            .into_iter()
+            .map(|target| FilterSpec {
+                regex: true,
+                text: r"x=(?<value>\d+)/(\d+)/(\d+)".into(),
+                regex_highlight: target,
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+        assert_eq!(file, LogdFile::parse(file.to_json().as_bytes()).unwrap());
     }
 }

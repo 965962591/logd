@@ -619,6 +619,52 @@ mod tests {
     }
 
     #[test]
+    fn capture_highlight_does_not_change_filter_counts_or_visibility() {
+        use crate::RegexHighlight;
+
+        let (data, idx) = build("x=1 x=2\nx\nx=\ny\nx noise\nother\n");
+        for target in [
+            RegexHighlight::FullMatch,
+            RegexHighlight::CaptureIndex(1),
+            RegexHighlight::from_group("1,2"),
+        ] {
+            let matcher = matcher(vec![
+                FilterSpec {
+                    regex: true,
+                    text: r"x(?:=(\d*)(?:/(\d*))?)?".into(),
+                    regex_highlight: target,
+                    ..Default::default()
+                },
+                FilterSpec {
+                    text: "y".into(),
+                    ..Default::default()
+                },
+                FilterSpec {
+                    text: "noise".into(),
+                    excluding: true,
+                    ..Default::default()
+                },
+            ]);
+            let result = scan_all_with_query_and_counts_for_filters(
+                &data,
+                &idx,
+                &matcher,
+                &Query::always_true(),
+                &[true, true, false],
+                &Progress::default(),
+            )
+            .unwrap();
+            let ScanOutcome::Matched(lines) = result.outcome else {
+                panic!()
+            };
+            assert_eq!(lines, [0, 1, 2, 3]);
+            // The multi-file result mask doesn't select the exclude rule.
+            assert_eq!(result.selected_filter_lines, [0, 1, 2, 3, 4]);
+            assert_eq!(result.filter_counts, [4, 1, 1]);
+        }
+    }
+
+    #[test]
     fn selected_filter_lines_ignore_query_but_respect_excludes() {
         let (data, idx) = build("alpha beta\nalpha\nalpha noise\nalpha local\nbeta\n");
         let matcher = matcher(vec![

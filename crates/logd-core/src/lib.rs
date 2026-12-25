@@ -31,7 +31,9 @@ pub use log_templates::{
 };
 pub use logd::LogdFile;
 pub use logline::{Level, LogLine, Ts};
-pub use matcher::{FilterScope, FilterSpec, HighlightMode, MatcherSet, Span, Verdict};
+pub use matcher::{
+    FilterScope, FilterSpec, HighlightMode, MatcherSet, RegexHighlight, Span, Verdict,
+};
 pub use merge::{MergedRow, MergedView, TimedLine};
 pub use progress::Progress;
 pub use query::{CompileOptions, Query, QueryScratch};

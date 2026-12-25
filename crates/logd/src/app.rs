@@ -34,7 +34,7 @@ use gpui_kit::component::{
 use logd_core::{
     fuzzy_score, mine_log_templates, read_template_hits, Encoding, FieldCatalog, FileSource,
     FilterScope, FilterSpec, HighlightMode, LogTemplateReport, LogdFile, MatcherSet,
-    Progress as ScanProgress, Query, TatFile, TemplateHit, TemplateHitCursor,
+    Progress as ScanProgress, Query, RegexHighlight, TatFile, TemplateHit, TemplateHitCursor,
     TEMPLATE_HIT_PAGE_SIZE,
 };
 
@@ -417,6 +417,9 @@ pub struct LogdApp {
     search_suggestion_index: Option<usize>,
     search_navigation: Option<(PathBuf, u64)>,
     filter_text: Entity<InputState>,
+    filter_capture_group: Entity<InputState>,
+    filter_regex: bool,
+    filter_editor_error: Option<String>,
     filter_description: Entity<InputState>,
     filter_group: Entity<InputState>,
     filter_fore: Entity<ColorPickerState>,
@@ -463,6 +466,10 @@ impl LogdApp {
         let search_controls_focus = cx.focus_handle();
         let filter_text = cx.new(|cx| {
             InputState::new(window, cx).placeholder(text(Key::FilterTextPlaceholder, language))
+        });
+        let filter_capture_group = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(text(Key::FilterCaptureGroupPlaceholder, language))
         });
         let filter_description = cx.new(|cx| {
             InputState::new(window, cx)
@@ -547,16 +554,18 @@ impl LogdApp {
             .detach();
         cx.subscribe(&filter_back, |_, _, _: &ColorPickerEvent, cx| cx.notify())
             .detach();
-        cx.subscribe_in(
-            &filter_text,
-            window,
-            |this, _, ev: &InputEvent, window, cx| {
+        for input in [&filter_text, &filter_capture_group] {
+            cx.subscribe_in(input, window, |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.commit_filter(window, cx);
+                } else if matches!(ev, InputEvent::Change)
+                    && this.filter_editor_error.take().is_some()
+                {
+                    cx.notify();
                 }
-            },
-        )
-        .detach();
+            })
+            .detach();
+        }
         cx.subscribe_in(
             &regex_table_pattern,
             window,
@@ -688,6 +697,9 @@ impl LogdApp {
             search_suggestion_index: None,
             search_navigation: None,
             filter_text,
+            filter_capture_group,
+            filter_regex: false,
+            filter_editor_error: None,
             filter_description,
             filter_group,
             filter_fore,
@@ -1744,6 +1756,10 @@ impl LogdApp {
     pub(crate) fn begin_add_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_editor_open = true;
         self.editing_filter = None;
+        self.filter_regex = false;
+        self.filter_editor_error = None;
+        self.filter_capture_group
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.filter_text
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.filter_description
@@ -1849,6 +1865,11 @@ impl LogdApp {
         let filter = self.filters[index].clone();
         self.filter_editor_open = true;
         self.editing_filter = Some(index);
+        self.filter_regex = filter.regex;
+        self.filter_editor_error = None;
+        self.filter_capture_group.update(cx, |state, cx| {
+            state.set_value(filter.regex_highlight.group(), window, cx)
+        });
         self.filter_text
             .update(cx, |state, cx| state.set_value(filter.text, window, cx));
         self.filter_description.update(cx, |state, cx| {
@@ -1865,42 +1886,52 @@ impl LogdApp {
     }
 
     fn commit_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.filter_editor_open {
+            return;
+        }
         let value = self.filter_text.read(cx).value().trim().to_string();
         if value.is_empty() {
             return;
         }
-        let description = self.filter_description.read(cx).value().trim().to_string();
-        let group = self.filter_group.read(cx).value().trim().to_string();
-        let fore = self.filter_fore.read(cx).value().map(hsla_to_rgb);
-        let back = self.filter_back.read(cx).value().map(hsla_to_rgb);
-        match self.editing_filter {
-            Some(index) if index < self.filters.len() => {
-                self.filters[index].text = value;
-                self.filters[index].description = description;
-                self.filters[index].group = group;
-                self.filters[index].fore = fore;
-                self.filters[index].back = back;
-                self.filters[index].scope = self.filter_scope;
-                self.filters[index].bold = self.filter_bold;
-                self.filters[index].font_size = self.filter_font_size;
-                self.selected_filter = Some(index);
-            }
-            _ => {
-                self.filters.push(FilterSpec {
-                    text: value,
-                    description,
-                    group,
+        let editing = self
+            .editing_filter
+            .filter(|&index| index < self.filters.len());
+        let draft = FilterSpec {
+            text: value,
+            description: self.filter_description.read(cx).value().trim().to_string(),
+            group: self.filter_group.read(cx).value().trim().to_string(),
+            fore: self.filter_fore.read(cx).value().map(hsla_to_rgb),
+            back: self.filter_back.read(cx).value().map(hsla_to_rgb),
+            scope: self.filter_scope,
+            bold: self.filter_bold,
+            font_size: self.filter_font_size,
+            regex: self.filter_regex,
+            regex_highlight: if self.filter_regex {
+                RegexHighlight::from_group(&self.filter_capture_group.read(cx).value())
+            } else {
+                RegexHighlight::default()
+            },
+            ..editing.map_or_else(
+                || FilterSpec {
                     mode: HighlightMode::Field,
-                    fore,
-                    back,
-                    scope: self.filter_scope,
-                    bold: self.filter_bold,
-                    font_size: self.filter_font_size,
                     ..Default::default()
-                });
-                self.selected_filter = Some(self.filters.len() - 1);
-            }
+                },
+                |index| self.filters[index].clone(),
+            )
+        };
+        if let Some(error) = filter_regex_error(&draft, self.language) {
+            self.filter_editor_error = Some(error);
+            cx.notify();
+            return;
         }
+        if let Some(index) = editing {
+            self.filters[index] = draft;
+            self.selected_filter = Some(index);
+        } else {
+            self.filters.push(draft);
+            self.selected_filter = Some(self.filters.len() - 1);
+        }
+        self.filter_editor_error = None;
         self.filter_editor_open = false;
         self.editing_filter = None;
         self.filter_text
@@ -2148,6 +2179,19 @@ impl LogdApp {
     }
 
     fn save_filters_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        if let Some(error) = self
+            .filters
+            .iter()
+            .filter(|rule| rule.regex && !rule.regex_highlight.is_full_match())
+            .find_map(|rule| {
+                filter_regex_error(rule, self.language)
+                    .map(|error| format!("{}: {error}", rule.text))
+            })
+        {
+            self.status = Some(error);
+            cx.notify();
+            return false;
+        }
         let saved = if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("tat"))
@@ -2580,6 +2624,10 @@ impl LogdApp {
             .iter()
             .filter(|filter| filter.is_active())
             .cloned()
+            .map(|mut filter| {
+                filter.regex_highlight = RegexHighlight::default();
+                filter
+            })
             .collect()
     }
 
@@ -3980,11 +4028,7 @@ impl LogdApp {
                 }
 
                 let delta = event.delta.pixel_delta(window.line_height());
-                let horizontal_delta = if delta.x != px(0.) {
-                    delta.x
-                } else {
-                    delta.y
-                };
+                let horizontal_delta = if delta.x != px(0.) { delta.x } else { delta.y };
                 let max_offset = tab_scroll.max_offset().x;
                 if horizontal_delta == px(0.) || max_offset == px(0.) {
                     return;
@@ -4279,6 +4323,9 @@ impl LogdApp {
             selected,
             editor_open,
             editor_text,
+            editor_capture_group,
+            editor_regex,
+            editor_error,
             editor_description,
             editor_group,
             filter_fore,
@@ -4300,6 +4347,9 @@ impl LogdApp {
                 state.selected_filter,
                 state.filter_editor_open,
                 state.filter_text.clone(),
+                state.filter_capture_group.clone(),
+                state.filter_regex,
+                state.filter_editor_error.clone(),
                 state.filter_description.clone(),
                 state.filter_group.clone(),
                 state.filter_fore.clone(),
@@ -4351,6 +4401,27 @@ impl LogdApp {
                         .border_b_1()
                         .border_color(palette.border)
                         .child(Input::new(&editor_text).small())
+                        .child(
+                            Checkbox::new("filter-editor-regex")
+                                .xsmall()
+                                .checked(editor_regex)
+                                .label(text(Key::FilterRegex, lang))
+                                .on_click(window.listener_for(app, |this, checked, _, cx| {
+                                    this.filter_regex = *checked;
+                                    this.filter_editor_error = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(editor_regex, |form| {
+                            form.child(
+                                v_flex().gap_1()
+                                    .child(text(Key::FilterHighlightRange, lang))
+                                    .child(Input::new(&editor_capture_group).small()),
+                            )
+                        })
+                        .when_some(editor_error, |form, error| {
+                            form.child(div().text_color(palette.danger).child(error))
+                        })
                         .child(Input::new(&editor_description).small())
                         .child(Input::new(&editor_group).small())
                         .child(control_tooltip(
@@ -5271,6 +5342,21 @@ fn filter_group_drop_target<'a>(
     (target != from).then_some((target, after))
 }
 
+fn filter_regex_error(rule: &FilterSpec, lang: Language) -> Option<String> {
+    match rule.validate_regex_highlight() {
+        Ok(true) => None,
+        Ok(false) => {
+            let count = rule.regex_capture_count().unwrap_or(0) as u64;
+            Some(format!(
+                "{} ({})",
+                text(Key::FilterCaptureGroupMissing, lang),
+                crate::i18n::text_args(Key::FilterCaptureGroupCount, lang, [("count", count)])
+            ))
+        }
+        Err(error) => Some(format!("{}: {error}", text(Key::FilterRegexInvalid, lang))),
+    }
+}
+
 fn filter_groups(filters: &[FilterSpec]) -> Vec<(String, Vec<usize>)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (index, filter) in filters.iter().enumerate() {
@@ -5433,6 +5519,7 @@ fn render_filter_row(
     let context_app = app.clone();
     let bounds_panel = panel.clone();
     let can_navigate = filter.is_active() && match_count.is_none_or(|count| count > 0);
+    let capture_only = filter.regex && !filter.regex_highlight.is_full_match();
     h_flex()
         .id(("filter-row", index))
         .w_full()
@@ -5515,7 +5602,15 @@ fn render_filter_row(
                 ))
                 .child(control_tooltip(
                     ("filter-mode-tooltip", index),
-                    text(Key::FilterHighlightLine, lang),
+                    if capture_only {
+                        format!(
+                            "{}: {}",
+                            text(Key::FilterHighlightRange, lang),
+                            filter.regex_highlight.group()
+                        )
+                    } else {
+                        text(Key::FilterHighlightLine, lang).to_owned()
+                    },
                     ButtonGroup::new(("filter-mode-group", index))
                         .compact()
                         .xsmall()
@@ -5523,10 +5618,12 @@ fn render_filter_row(
                         .child(
                             Button::new(("filter-mode", index))
                                 .icon(IconName::GalleryVerticalEnd)
-                                .selected(filter.mode == HighlightMode::Line)
-                                .when(filter.mode == HighlightMode::Line, |button| {
-                                    button.primary()
-                                })
+                                .disabled(capture_only)
+                                .selected(!capture_only && filter.mode == HighlightMode::Line)
+                                .when(
+                                    !capture_only && filter.mode == HighlightMode::Line,
+                                    |button| button.primary(),
+                                )
                                 .accessibility_label(text(Key::FilterHighlightLine, lang))
                                 .on_click(window.listener_for(&mode_app, move |this, _, _, cx| {
                                     this.filters[index].mode = match this.filters[index].mode {
@@ -5650,36 +5747,40 @@ fn render_filter_row(
                     )
                 }),
         )
-        .child(control_tooltip(
-            ("filter-previous-match-tooltip", index),
-            text(Key::PreviousFilterMatch, lang),
-            Button::new(("filter-previous-match", index))
-                .icon(IconName::ArrowUp)
-                .xsmall()
-                .ghost()
-                .disabled(!can_navigate)
-                .accessibility_label(text(Key::PreviousFilterMatch, lang))
-                .on_click(window.listener_for(&previous_app, move |this, _, _, cx| {
-                    this.jump_filter_match(index, false, cx);
-                })),
+        .child(
+            control_tooltip(
+                ("filter-previous-match-tooltip", index),
+                text(Key::PreviousFilterMatch, lang),
+                Button::new(("filter-previous-match", index))
+                    .icon(IconName::ArrowUp)
+                    .xsmall()
+                    .ghost()
+                    .disabled(!can_navigate)
+                    .accessibility_label(text(Key::PreviousFilterMatch, lang))
+                    .on_click(window.listener_for(&previous_app, move |this, _, _, cx| {
+                        this.jump_filter_match(index, false, cx);
+                    })),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation()),
         )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation()))
-        .child(control_tooltip(
-            ("filter-next-match-tooltip", index),
-            text(Key::NextFilterMatch, lang),
-            Button::new(("filter-next-match", index))
-                .icon(IconName::ArrowDown)
-                .xsmall()
-                .ghost()
-                .disabled(!can_navigate)
-                .accessibility_label(text(Key::NextFilterMatch, lang))
-                .on_click(window.listener_for(&next_app, move |this, _, _, cx| {
-                    this.jump_filter_match(index, true, cx);
-                })),
+        .child(
+            control_tooltip(
+                ("filter-next-match-tooltip", index),
+                text(Key::NextFilterMatch, lang),
+                Button::new(("filter-next-match", index))
+                    .icon(IconName::ArrowDown)
+                    .xsmall()
+                    .ghost()
+                    .disabled(!can_navigate)
+                    .accessibility_label(text(Key::NextFilterMatch, lang))
+                    .on_click(window.listener_for(&next_app, move |this, _, _, cx| {
+                        this.jump_filter_match(index, true, cx);
+                    })),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation()),
         )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation()))
         .child(
             div()
                 .id(("filter-match-count-control", index))

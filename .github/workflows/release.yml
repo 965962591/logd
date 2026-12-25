@@ -33,8 +33,10 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG || github.sha }}
 
-      - name: Install Rust
-        run: rustup toolchain install --no-self-update
+      - name: Install repository Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version
 
       - name: Verify tag matches Cargo version
         id: package
@@ -76,8 +78,10 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.commit }}
 
-      - name: Install Rust
-        run: rustup toolchain install --no-self-update
+      - name: Install repository Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version
 
       - name: Cache Rust build files
         uses: Swatinem/rust-cache@v2
@@ -223,8 +227,10 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.commit }}
 
-      - name: Install Rust
-        run: rustup toolchain install --no-self-update
+      - name: Install repository Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version
 
       - name: Cache Rust build files
         uses: Swatinem/rust-cache@v2

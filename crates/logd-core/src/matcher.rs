@@ -43,6 +43,83 @@ impl HighlightMode {
     }
 }
 
+/// A regex's paint target. Whole-match preserves the rule's existing line/field mode.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegexHighlight {
+    #[default]
+    FullMatch,
+    CaptureIndex(usize),
+    CaptureName(String),
+    CaptureGroups(Vec<String>),
+}
+
+impl RegexHighlight {
+    /// Parse comma- or whitespace-separated selectors without compiling. Blank means
+    /// full match; missing groups and empty comma-delimited entries fail validation.
+    pub fn from_group(value: &str) -> Self {
+        let value = value.trim();
+        if value.is_empty() {
+            return Self::FullMatch;
+        }
+        let mut groups = Vec::new();
+        for field in value.split([',', '，']) {
+            let field = field.trim();
+            if field.is_empty() {
+                groups.push(String::new());
+            } else {
+                groups.extend(field.split_whitespace().map(str::to_owned));
+            }
+        }
+        match groups.as_slice() {
+            [single] => single
+                .parse()
+                .ok()
+                .filter(|_| single.bytes().all(|b| b.is_ascii_digit()))
+                .map_or_else(|| Self::CaptureName(single.clone()), Self::CaptureIndex),
+            _ => Self::CaptureGroups(groups),
+        }
+    }
+
+    /// Return the editor/config selector; blank represents the default target.
+    pub fn group(&self) -> String {
+        match self {
+            Self::FullMatch => String::new(),
+            Self::CaptureIndex(index) => index.to_string(),
+            Self::CaptureName(name) => name.clone(),
+            Self::CaptureGroups(groups) => groups.join(","),
+        }
+    }
+
+    pub fn is_full_match(&self) -> bool {
+        matches!(self, Self::FullMatch)
+    }
+
+    fn capture_indices(&self, regex: &Regex) -> Option<Vec<usize>> {
+        let index = |i| (i > 0 && i < regex.captures_len()).then_some(i);
+        let name = |name: &str| regex.capture_names().position(|n| n == Some(name));
+        let mut indices = match self {
+            Self::FullMatch => return Some(Vec::new()),
+            Self::CaptureIndex(i) => vec![index(*i)?],
+            Self::CaptureName(key) => vec![name(key)?],
+            Self::CaptureGroups(groups) if groups.is_empty() => return None,
+            Self::CaptureGroups(groups) => groups
+                .iter()
+                .map(|key| {
+                    if key.bytes().all(|b| b.is_ascii_digit()) {
+                        key.parse().ok().and_then(index)
+                    } else {
+                        name(key)
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?,
+        };
+        indices.sort_unstable();
+        indices.dedup();
+        Some(indices)
+    }
+}
+
 /// Which imported log files a configured filter applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,6 +155,8 @@ pub struct FilterSpec {
     /// log view's default size; it is deliberately omitted from new filters.
     pub font_size: Option<u16>,
     pub mode: HighlightMode,
+    #[serde(skip_serializing_if = "RegexHighlight::is_full_match")]
+    pub regex_highlight: RegexHighlight,
     /// Whether this filter is shared by all imported files or only the active file.
     pub scope: FilterScope,
     /// 读到的、我们不认识的属性。回写时原样吐回去，保证 .tat 往返不丢信息。
@@ -101,6 +180,7 @@ impl Default for FilterSpec {
             italic: false,
             font_size: None,
             mode: HighlightMode::default(),
+            regex_highlight: RegexHighlight::default(),
             scope: FilterScope::default(),
             extra: Vec::new(),
         }
@@ -111,6 +191,37 @@ impl FilterSpec {
     /// 参与匹配的条件：启用 + 关键字非空。
     pub fn is_active(&self) -> bool {
         self.enabled && !self.text.is_empty()
+    }
+
+    /// Validate one draft on save, even if disabled. An invalid regex returns
+    /// its compile error; a missing selected group returns false. No log is scanned.
+    pub fn validate_regex_highlight(&self) -> std::result::Result<bool, regex::Error> {
+        if !self.regex {
+            return Ok(true);
+        }
+        let regex = RegexBuilder::new(&self.regex_pattern()).build()?;
+        Ok(self.regex_highlight.capture_indices(&regex).is_some())
+    }
+
+    /// Number of numbered capture groups in the compiled pattern. Group 0 is
+    /// the whole match and is intentionally excluded from this count.
+    pub fn regex_capture_count(&self) -> std::result::Result<usize, regex::Error> {
+        if !self.regex {
+            return Ok(0);
+        }
+        Ok(RegexBuilder::new(&self.regex_pattern())
+            .build()?
+            .captures_len()
+            .saturating_sub(1))
+    }
+
+    fn regex_pattern(&self) -> String {
+        // Inline flag keeps case-sensitive and insensitive rules in the same RegexSet.
+        if self.case_sensitive {
+            self.text.clone()
+        } else {
+            format!("(?i){}", self.text)
+        }
     }
 }
 
@@ -130,6 +241,7 @@ pub struct Verdict {
 }
 
 pub struct MatcherSet {
+    encoding: Encoding,
     filters: Vec<FilterSpec>,
     ac_cs: Option<AhoCorasick>,
     ac_cs_ids: Vec<usize>,
@@ -137,8 +249,8 @@ pub struct MatcherSet {
     ac_ci_ids: Vec<usize>,
     re_set: Option<RegexSet>,
     re_ids: Vec<usize>,
-    /// 只在渲染取 span 时用。
-    re_each: Vec<(usize, Regex)>,
+    /// One compiled regex and its resolved group indices per rule, only used for visible rows.
+    re_each: Vec<(usize, Regex, Vec<usize>)>,
     has_include: bool,
     has_exclude: bool,
 }
@@ -152,6 +264,7 @@ impl MatcherSet {
     /// 一条过滤器都没有：全部行可见，无高亮。
     pub fn empty() -> Self {
         Self {
+            encoding: Encoding::Utf8,
             filters: Vec::new(),
             ac_cs: None,
             ac_cs_ids: Vec::new(),
@@ -183,16 +296,12 @@ impl MatcherSet {
             }
 
             if f.regex {
-                // 大小写用内联 flag 控制，这样一个 RegexSet 就能混装两种。
-                let pat = if f.case_sensitive {
-                    f.text.clone()
-                } else {
-                    format!("(?i){}", f.text)
-                };
+                let pat = f.regex_pattern();
                 let one = RegexBuilder::new(&pat)
                     .build()
                     .with_context(|| format!("正则编译失败：{}", f.text))?;
-                re_each.push((i, one));
+                let captures = f.regex_highlight.capture_indices(&one).unwrap_or_default();
+                re_each.push((i, one, captures));
                 res.push(pat);
                 re_ids.push(i);
             } else {
@@ -233,6 +342,7 @@ impl MatcherSet {
         };
 
         Ok(Self {
+            encoding: enc,
             ac_cs: build_ac(lit_cs, false)?,
             ac_cs_ids,
             ac_ci: build_ac(lit_ci, true)?,
@@ -248,6 +358,26 @@ impl MatcherSet {
 
     pub fn filters(&self) -> &[FilterSpec] {
         &self.filters
+    }
+
+    pub(crate) fn only_regex_highlight_changed(&self, next: &Self) -> bool {
+        if self.encoding != next.encoding || self.filters.len() != next.filters.len() {
+            return false;
+        }
+        let mut changed = false;
+        for (old, new) in self.filters.iter().zip(&next.filters) {
+            if old.regex_highlight != new.regex_highlight {
+                changed = true;
+                let mut old = old.clone();
+                old.regex_highlight = new.regex_highlight.clone();
+                if old != *new {
+                    return false;
+                }
+            } else if old != new {
+                return false;
+            }
+        }
+        changed
     }
 
     /// 一条过滤器都没启用时，全部行都可见，且没有任何高亮。
@@ -357,23 +487,24 @@ impl MatcherSet {
         let mut excluded = false;
         let mut line_filter: Option<usize> = None;
 
-        let mut note = |f: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
+        let mut note = |f: usize, range: Option<(usize, usize)>, spans: &mut Vec<Span>| {
             let spec = &self.filters[f];
             if spec.excluding {
                 excluded = true;
                 return;
             }
             hit_include = true;
-            match spec.mode {
-                HighlightMode::Line => {
-                    // 下标越小优先级越高
-                    line_filter = Some(line_filter.map_or(f, |cur| cur.min(f)));
-                }
-                HighlightMode::Field => spans.push(Span {
+            if spec.mode == HighlightMode::Line
+                && (!spec.regex || spec.regex_highlight.is_full_match())
+            {
+                // 下标越小优先级越高
+                line_filter = Some(line_filter.map_or(f, |cur| cur.min(f)));
+            } else if let Some((start, end)) = range.filter(|(start, end)| start < end) {
+                spans.push(Span {
                     filter: f,
                     start,
                     end,
-                }),
+                });
             }
         };
 
@@ -383,7 +514,11 @@ impl MatcherSet {
         ] {
             let Some(ac) = ac else { continue };
             for m in ac.find_overlapping_iter(line) {
-                note(ids[m.pattern().as_usize()], m.start(), m.end(), spans);
+                note(
+                    ids[m.pattern().as_usize()],
+                    Some((m.start(), m.end())),
+                    spans,
+                );
             }
         }
 
@@ -391,12 +526,29 @@ impl MatcherSet {
             let hits = set.matches(line);
             if hits.matched_any() {
                 // re_each、re_ids、RegexSet 的模式三者同序，下标可以直接对上。
-                for (k, (f, re)) in self.re_each.iter().enumerate() {
+                for (k, (f, re, captures)) in self.re_each.iter().enumerate() {
                     if !hits.matched(k) {
                         continue;
                     }
-                    for m in re.find_iter(line) {
-                        note(*f, m.start(), m.end(), spans);
+                    // Full-pattern hits determine visibility even when the chosen group
+                    // is absent, empty, or invalid in a manually edited configuration.
+                    note(*f, None, spans);
+                    let spec = &self.filters[*f];
+                    if spec.excluding {
+                        continue;
+                    }
+                    if !captures.is_empty() {
+                        for matched in re.captures_iter(line) {
+                            for group in captures.iter().filter_map(|&index| matched.get(index)) {
+                                note(*f, Some((group.start(), group.end())), spans);
+                            }
+                        }
+                    } else if spec.regex_highlight.is_full_match()
+                        && spec.mode == HighlightMode::Field
+                    {
+                        for m in re.find_iter(line) {
+                            note(*f, Some((m.start(), m.end())), spans);
+                        }
                     }
                 }
             }
@@ -567,6 +719,144 @@ mod tests {
         }]);
         assert!(m.is_visible(b"Magic:  1234"));
         assert!(!m.is_visible(b"Magic: abc"));
+    }
+
+    #[test]
+    fn capture_highlight_skips_unmatched_optional_and_empty_groups() {
+        let matcher = set(vec![FilterSpec {
+            regex: true,
+            regex_highlight: RegexHighlight::CaptureName("value".into()),
+            ..lit(r"ABC(?:=(?<value>\d*))?")
+        }]);
+        let line = b"ABC ABC= ABC=42";
+        let mut spans = Vec::new();
+        for raw in [b"ABC".as_slice(), b"ABC="] {
+            assert!(matcher.analyze(raw, &mut spans).visible);
+            assert!(spans.is_empty());
+        }
+        assert!(matcher.analyze(line, &mut spans).visible);
+        assert_eq!(
+            spans,
+            vec![Span {
+                filter: 0,
+                start: 13,
+                end: 15
+            }]
+        );
+    }
+
+    #[test]
+    fn capture_target_validates_even_when_rule_is_disabled() {
+        let mut rule = FilterSpec {
+            enabled: false,
+            regex: true,
+            ..lit(r"x=(?<value>\d+)")
+        };
+        for selector in ["", "1", "value"] {
+            rule.regex_highlight = RegexHighlight::from_group(selector);
+            assert!(rule.validate_regex_highlight().unwrap(), "{selector}");
+        }
+        for selector in ["0", "2", "Value", "missing", "184467440737095516160"] {
+            rule.regex_highlight = RegexHighlight::from_group(selector);
+            assert!(!rule.validate_regex_highlight().unwrap(), "{selector}");
+        }
+        rule.enabled = true;
+        let matcher = set(vec![rule.clone()]);
+        let mut spans = Vec::new();
+        assert!(matcher.analyze(b"x=12", &mut spans).visible);
+        assert!(
+            spans.is_empty(),
+            "Invalid imported targets must not paint a fallback"
+        );
+        rule.text = "(".into();
+        assert!(rule.validate_regex_highlight().is_err());
+    }
+
+    #[test]
+    fn multiple_capture_highlights_accept_commas_spaces_and_names() {
+        let line = b"x=12/23/34 x=45/56/67";
+        for selector in ["1,3", "1 3", "1, 3", "1，3", "3 1 1 third", "first,third"] {
+            let rule = FilterSpec {
+                regex: true,
+                regex_highlight: RegexHighlight::from_group(selector),
+                ..lit(r"x=(?<first>\d+)/(\d+)/(?<third>\d+)")
+            };
+            assert!(rule.validate_regex_highlight().unwrap(), "{selector}");
+            let mut spans = Vec::new();
+            let verdict = set(vec![rule]).analyze(line, &mut spans);
+            assert!(verdict.visible);
+            assert!(verdict.line_filter.is_none());
+            let highlighted: Vec<_> = spans.iter().map(|s| &line[s.start..s.end]).collect();
+            assert_eq!(highlighted, [b"12", b"34", b"45", b"67"], "{selector}");
+        }
+    }
+
+    #[test]
+    fn example_with_one_capture_rejects_group_three() {
+        let rule = FilterSpec {
+            regex: true,
+            regex_highlight: RegexHighlight::from_group("1,3"),
+            ..lit(r"CWV/CWR/CWS:\d+/\d+/(\d+)")
+        };
+        assert_eq!(rule.regex_capture_count().unwrap(), 1);
+        assert!(!rule.validate_regex_highlight().unwrap());
+    }
+
+    #[test]
+    fn multiple_capture_highlights_reject_invalid_entries_and_skip_absent_captures() {
+        let rule = FilterSpec {
+            regex: true,
+            regex_highlight: RegexHighlight::from_group("1 3"),
+            ..lit(r"x=(\d+)(?:(/)(\d*))?")
+        };
+        let line = b"x=12/34 x=56/ x=78";
+        let mut spans = Vec::new();
+        let matcher = set(vec![rule.clone()]);
+        assert!(matcher.analyze(line, &mut spans).visible);
+        let highlighted: Vec<_> = spans.iter().map(|s| &line[s.start..s.end]).collect();
+        assert_eq!(highlighted, [b"12", b"34", b"56", b"78"]);
+
+        for selector in ["1,4", "0 3", "1,missing", "1,,3", ",", "1,"] {
+            let bad = FilterSpec {
+                regex_highlight: RegexHighlight::from_group(selector),
+                ..rule.clone()
+            };
+            assert!(!bad.validate_regex_highlight().unwrap(), "{selector}");
+            assert!(set(vec![bad]).analyze(line, &mut spans).visible);
+            assert!(spans.is_empty(), "{selector}");
+        }
+    }
+
+    #[test]
+    fn capture_highlight_uses_existing_overlap_priority() {
+        let matcher = set(vec![
+            FilterSpec {
+                regex: true,
+                regex_highlight: RegexHighlight::CaptureIndex(1),
+                ..lit(r"x=(12)")
+            },
+            FilterSpec {
+                mode: HighlightMode::Field,
+                ..lit("123")
+            },
+        ]);
+        let mut spans = Vec::new();
+        matcher.analyze(b"x=123", &mut spans);
+        assert_eq!(
+            spans,
+            vec![
+                Span {
+                    filter: 0,
+                    start: 2,
+                    end: 4
+                },
+                Span {
+                    filter: 1,
+                    start: 4,
+                    end: 5
+                },
+            ]
+        );
     }
 
     #[test]
