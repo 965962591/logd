@@ -24,8 +24,6 @@ const SEARCH_MIN_WIDTH: f32 = 300.0;
 const SEARCH_BUTTON_SIZE: Pixels = px(28.);
 const SEARCH_TRANSITION: Duration = Duration::from_millis(180);
 const SEARCH_WIDTH_RATIO: f32 = 0.4;
-const APP_ICON_BYTES: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/2.png"));
 const REGEX_TABLE_SVG: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../public/re.svg"));
 const FUZZY_SEARCH_SVG: &[u8] = include_bytes!(concat!(
@@ -53,8 +51,6 @@ const MARK_FILLED_SVG: &[u8] = include_bytes!(concat!(
     "/../../public/mark-filled.svg"
 ));
 
-static APP_ICON: LazyLock<Arc<Image>> =
-    LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_BYTES.to_vec())));
 static SEARCH_ENABLE_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Svg,
@@ -214,10 +210,6 @@ pub fn popup_menu(
             .content(move |_, _, _| menu.clone());
     }
     popover.into_any_element()
-}
-
-pub fn app_icon() -> impl IntoElement {
-    img(APP_ICON.clone()).size(px(20.)).flex_none()
 }
 
 pub fn panel_toggle(

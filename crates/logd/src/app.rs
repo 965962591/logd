@@ -3840,16 +3840,6 @@ impl LogdApp {
             .items_center()
             .gap_1()
             .pl_2()
-            .child(
-                h_flex()
-                    .id("title-app-drag")
-                    .h_full()
-                    .items_center()
-                    .gap_1()
-                    .px_1()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(title_bar::app_icon()),
-            )
             .child(self.menu_button(Key::File, window, cx))
             .child(self.menu_button(Key::View, window, cx))
             .child(self.menu_button(Key::Encoding, window, cx))
