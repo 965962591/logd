@@ -2,7 +2,7 @@
 
 > 每次继续开发前先读这里，再读 `doc/PLAN.md`。完成一项就更新本文件。
 
-最后更新：2026-12-25
+最后更新：2026-12-26
 
 ## 当前状态
 
@@ -13,7 +13,9 @@
 
 ### 本地与发布 CI 使用 Nightly
 
-- `rust-toolchain.toml` 固定为 `nightly-2026-12-22`。发布 CI 的版本检查、Windows 打包和 macOS 打包均从该文件安装工具链，并输出 `rustc --version`；Cargo 的 Rust edition 和最低版本声明不变。
+- 本地与发布 CI 共用 `rust-toolchain.toml` 的 Nightly 通道。CI 的版本检查、Windows 打包和 macOS 打包均从该文件安装工具链，并输出 `rustc --version`；Rust edition 和最低版本声明不变。
+- Apple Silicon 发布构建在 Nightly `33686a574` 上因 `pathfinder_simd 0.5.6` 的旧 LLVM intrinsic ABI 触发 ICE。仅将该间接依赖升级到 `0.5.7`，改用 Rust 的 AArch64 NEON intrinsic，未改 GPUI 或发布流程。
+- Windows x64 工作区 329 项测试通过。使用本机 Nightly `bd0fb336e` 交叉编译 `pathfinder_geometry 0.5.1` 与 `pathfinder_simd 0.5.7` 的 `aarch64-apple-darwin` Release 通过；完整 macOS DMG 仍待 GitHub Actions 验证。
 
 ### 正则过滤器：捕获组和匹配内数值高亮
 
