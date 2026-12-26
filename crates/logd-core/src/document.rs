@@ -8,7 +8,7 @@
 //! - **视图行号**（`row`）：当前列表里的第几项。先应用筛选、临时展开和锁定行，
 //!   再跳过用户手动折叠的行。
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use crate::index::LineIndex;
 use crate::matcher::{MatcherSet, Span};
@@ -748,22 +748,41 @@ impl Document {
     /// copy operations use this to keep their buffers proportional to the
     /// user's selection rather than to the mapped file size.
     pub fn line_text(&self, file_line: u64) -> Option<String> {
+        let raw = self.line_bytes(file_line)?;
+        Some(prepare_plain(raw, self.encoding, self.max_render_bytes).text)
+    }
+
+    /// Look up enabled include descriptions for one original, zero-based file line.
+    /// Intended for UI hover: uses the compiled matcher on the untruncated bytes,
+    /// without changing the viewport or scan state. Returns no entries for an
+    /// invalid line and suppresses blank or repeated descriptions in rule order.
+    pub fn filter_descriptions_at(&self, file_line: u64) -> Vec<&str> {
+        let Some(raw) = self.line_bytes(file_line) else {
+            return Vec::new();
+        };
+        let mut hits = Vec::new();
+        self.matcher.matching_filters(raw, &mut hits);
+        let mut seen = HashSet::new();
+        self.matcher
+            .filters()
+            .iter()
+            .zip(hits)
+            .filter(|(filter, hit)| *hit && !filter.excluding)
+            .map(|(filter, _)| filter.description.trim())
+            .filter(|desc| !desc.is_empty() && seen.insert(*desc))
+            .collect()
+    }
+
+    fn line_bytes(&self, file_line: u64) -> Option<&[u8]> {
+        let data = self.source.data();
         let mut line_buf = Vec::with_capacity(1);
-        self.index
-            .line_spans(self.source.data(), file_line, 1, &mut line_buf);
+        self.index.line_spans(data, file_line, 1, &mut line_buf);
         let &(start, end) = line_buf.first()?;
         let mut start = start as usize;
         if start == 0 {
             start = self.source.bom_len().min(end as usize);
         }
-        Some(
-            prepare_plain(
-                &self.source.data()[start..end as usize],
-                self.encoding,
-                self.max_render_bytes,
-            )
-            .text,
-        )
+        Some(&data[start..end as usize])
     }
 
     /// 按**文件行号**跳转，两种视图下都好用。
@@ -969,6 +988,53 @@ mod tests {
         assert_eq!(d.line_text(10).as_deref(), Some("0010 TARGET payload"));
         assert_eq!(d.viewport().anchor_line(), 0);
         assert_eq!(d.line_text(1000), None);
+    }
+
+    #[test]
+    fn filter_descriptions_use_original_line_hits_in_rule_order() {
+        let mut d = doc_from(
+            "\u{feff}用于截断的中文前缀 CWV CWV blocked\r\nblocked\r\ncwv\r\n",
+            10.,
+            50.,
+        );
+        d.set_max_render_bytes(16);
+        let literal = |text: &str, description: &str| FilterSpec {
+            text: text.into(),
+            description: description.into(),
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let rules = vec![
+            FilterSpec {
+                text: r"CWV(?::(\d+))?".into(),
+                regex: true,
+                regex_highlight: RegexHighlight::CaptureIndex(1),
+                ..literal("CWV", "曝光字段")
+            },
+            literal("CWV", " 同一行的第二条说明 "),
+            literal("CWV", "曝光字段"),
+            literal("CWV", " "),
+            FilterSpec {
+                enabled: false,
+                ..literal("CWV", "禁用规则")
+            },
+            FilterSpec {
+                excluding: true,
+                ..literal("blocked", "排除规则")
+            },
+        ];
+        d.set_matcher(Arc::new(MatcherSet::new(rules, Encoding::Utf8).unwrap()));
+        let row = &d.rows()[0];
+        assert!(row.truncated);
+        assert!(!row.text.contains("CWV"));
+        assert_eq!(
+            d.filter_descriptions_at(0),
+            ["曝光字段", "同一行的第二条说明"]
+        );
+        assert!(d.filter_descriptions_at(1).is_empty());
+        assert!(d.filter_descriptions_at(2).is_empty());
+        assert!(d.filter_descriptions_at(3).is_empty());
+        assert_eq!(d.viewport().anchor_line(), 0);
     }
 
     #[test]

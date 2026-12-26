@@ -421,6 +421,8 @@ pub struct LogdApp {
     filter_number_ordinals: Entity<InputState>,
     filter_highlight_numbers: bool,
     filter_regex: bool,
+    filter_excluding: bool,
+    filter_case_sensitive: bool,
     filter_editor_error: Option<String>,
     filter_description: Entity<InputState>,
     filter_group: Entity<InputState>,
@@ -708,6 +710,8 @@ impl LogdApp {
             filter_number_ordinals,
             filter_highlight_numbers: false,
             filter_regex: false,
+            filter_excluding: false,
+            filter_case_sensitive: false,
             filter_editor_error: None,
             filter_description,
             filter_group,
@@ -1768,6 +1772,8 @@ impl LogdApp {
         self.editing_filter = None;
         self.filter_copy = None;
         self.filter_regex = false;
+        self.filter_excluding = false;
+        self.filter_case_sensitive = false;
         self.filter_highlight_numbers = false;
         self.filter_editor_error = None;
         self.filter_capture_group
@@ -1901,6 +1907,8 @@ impl LogdApp {
     ) {
         self.filter_editor_open = true;
         self.filter_regex = filter.regex;
+        self.filter_excluding = filter.excluding;
+        self.filter_case_sensitive = filter.case_sensitive;
         self.filter_editor_error = None;
         self.filter_highlight_numbers =
             matches!(filter.regex_highlight, RegexHighlight::MatchNumbers(_));
@@ -1959,6 +1967,8 @@ impl LogdApp {
             bold: self.filter_bold,
             font_size: self.filter_font_size,
             regex: self.filter_regex,
+            excluding: self.filter_excluding,
+            case_sensitive: self.filter_case_sensitive,
             regex_highlight: if !self.filter_regex {
                 RegexHighlight::default()
             } else if self.filter_highlight_numbers {
@@ -4383,6 +4393,8 @@ impl LogdApp {
             editor_number_ordinals,
             editor_highlight_numbers,
             editor_regex,
+            editor_excluding,
+            editor_case_sensitive,
             editor_error,
             editor_description,
             editor_group,
@@ -4410,6 +4422,8 @@ impl LogdApp {
                 state.filter_number_ordinals.clone(),
                 state.filter_highlight_numbers,
                 state.filter_regex,
+                state.filter_excluding,
+                state.filter_case_sensitive,
                 state.filter_editor_error.clone(),
                 state.filter_description.clone(),
                 state.filter_group.clone(),
@@ -4431,7 +4445,6 @@ impl LogdApp {
         let cancel_app = app.clone();
         let reset_fore_app = app.clone();
         let reset_back_app = app.clone();
-        let bold_app = app.clone();
         let filter_panel = cx.entity().downgrade();
         let width_filter_panel = filter_panel.clone();
         let move_filter_panel = filter_panel.clone();
@@ -4524,29 +4537,23 @@ impl LogdApp {
                                     )),
                             )
                         })
-                        .child(control_tooltip(
-                            "filter-editor-scope-tooltip",
-                            format!(
-                                "{}: {}",
-                                text(Key::FilterScope, lang),
-                                filter_scope_label(filter_scope, lang)
-                            ),
-                            ButtonGroup::new("filter-editor-scope")
-                                .compact()
-                                .xsmall()
-                                .outline()
+                        .child(
+                            h_flex()
+                                .id("filter-editor-tools")
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .gap_1()
                                 .child(
-                                    Button::new("filter-scope")
-                                        .icon(IconName::Globe)
-                                        .selected(filter_scope == FilterScope::AllFiles)
-                                        .when(filter_scope == FilterScope::AllFiles, |button| {
-                                            button.primary()
-                                        })
-                                        .accessibility_label(format!(
+                                    filter_editor_tool(
+                                        "filter-scope",
+                                        format!(
                                             "{}: {}",
                                             text(Key::FilterScope, lang),
                                             filter_scope_label(filter_scope, lang)
-                                        ))
+                                        ),
+                                        filter_scope == FilterScope::AllFiles,
+                                    )
+                                        .icon(IconName::Globe)
                                         .on_click(window.listener_for(app, |this, _, _, cx| {
                                             this.filter_scope = match this.filter_scope {
                                                 FilterScope::AllFiles => FilterScope::CurrentFile,
@@ -4554,8 +4561,56 @@ impl LogdApp {
                                             };
                                             cx.notify();
                                         })),
+                                )
+                                .child(
+                                    filter_editor_tool(
+                                        "filter-editor-excluding",
+                                        text(Key::FilterExcluding, lang),
+                                        editor_excluding,
+                                    )
+                                    .icon(IconName::Minus)
+                                    .on_click(window.listener_for(app, |this, _, _, cx| {
+                                        this.filter_excluding = !this.filter_excluding;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    filter_editor_tool(
+                                        "filter-editor-case-sensitive",
+                                        text(Key::FilterCaseSensitive, lang),
+                                        editor_case_sensitive,
+                                    )
+                                    .icon(IconName::CaseSensitive)
+                                    .on_click(window.listener_for(app, |this, _, _, cx| {
+                                        this.filter_case_sensitive = !this.filter_case_sensitive;
+                                        this.filter_editor_error = None;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    filter_editor_tool("filter-bold", text(Key::FilterBold, lang), filter_bold)
+                                        .label("B")
+                                        .on_click(window.listener_for(app, |this, _, _, cx| {
+                                            this.filter_bold = !this.filter_bold;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    filter_editor_tool(
+                                        "filter-font-size",
+                                        text(Key::FilterFontSize, lang),
+                                        filter_font_size.is_some(),
+                                    )
+                                    .label(filter_font_size.map_or_else(
+                                        || "A".to_string(),
+                                        |size| size.to_string(),
+                                    ))
+                                    .on_click(window.listener_for(app, |this, _, _, cx| {
+                                        this.filter_font_size = next_filter_font_size(this.filter_font_size);
+                                        cx.notify();
+                                    })),
                                 ),
-                        ))
+                        )
                         .child(
                             h_flex()
                                 .flex_wrap()
@@ -4649,39 +4704,6 @@ impl LogdApp {
                                                         )),
                                                 ),
                                         )),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("filter-bold")
-                                        .label("B")
-                                        .selected(filter_bold)
-                                        .when(filter_bold, |button| button.primary())
-                                        .accessibility_label(text(Key::FilterBold, lang))
-                                        .on_click(window.listener_for(
-                                            &bold_app,
-                                            |this, _, _, cx| {
-                                                this.filter_bold = !this.filter_bold;
-                                                cx.notify();
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    Button::new("filter-font-size")
-                                        .label(filter_font_size.map_or_else(
-                                            || "A".to_string(),
-                                            |size| size.to_string(),
-                                        ))
-                                        .selected(filter_font_size.is_some())
-                                        .when(filter_font_size.is_some(), |button| button.primary())
-                                        .accessibility_label(text(Key::FilterFontSize, lang))
-                                        .on_click(window.listener_for(app, |this, _, _, cx| {
-                                            this.filter_font_size =
-                                                next_filter_font_size(this.filter_font_size);
-                                            cx.notify();
-                                        })),
                                 ),
                         )
                         .child(
@@ -5357,6 +5379,18 @@ impl Render for LogdApp {
     }
 }
 
+fn filter_editor_tool(id: &'static str, label: impl Into<SharedString>, selected: bool) -> Button {
+    let label = label.into();
+    Button::new(id)
+        .xsmall()
+        .outline()
+        .flex_shrink_0()
+        .selected(selected)
+        .when(selected, |button| button.primary())
+        .accessibility_label(label.clone())
+        .tooltip(label)
+}
+
 fn control_tooltip(
     id: impl Into<ElementId>,
     tooltip: impl Into<SharedString>,
@@ -5619,10 +5653,7 @@ fn render_filter_row(
     let row_app = app.clone();
     let double_app = app.clone();
     let enable_app = app.clone();
-    let exclude_app = app.clone();
     let mode_app = app.clone();
-    let regex_app = app.clone();
-    let case_app = app.clone();
     let scope_app = app.clone();
     let previous_app = app.clone();
     let next_app = app.clone();
@@ -5698,29 +5729,6 @@ fn render_filter_row(
         .child(
             h_flex()
                 .child(control_tooltip(
-                    ("filter-exclude-tooltip", index),
-                    text(Key::FilterExcluding, lang),
-                    ButtonGroup::new(("filter-exclude-group", index))
-                        .compact()
-                        .xsmall()
-                        .outline()
-                        .child(
-                            Button::new(("filter-exclude", index))
-                                .icon(IconName::Minus)
-                                .selected(filter.excluding)
-                                .when(filter.excluding, |button| button.primary())
-                                .accessibility_label(text(Key::FilterExcluding, lang))
-                                .on_click(window.listener_for(
-                                    &exclude_app,
-                                    move |this, _, _, cx| {
-                                        this.filters[index].excluding =
-                                            !this.filters[index].excluding;
-                                        this.filters_changed(cx);
-                                    },
-                                )),
-                        ),
-                ))
-                .child(control_tooltip(
                     ("filter-mode-tooltip", index),
                     if spans_only {
                         format!(
@@ -5758,48 +5766,6 @@ fn render_filter_row(
                                         HighlightMode::Field => HighlightMode::Line,
                                         HighlightMode::Line => HighlightMode::Field,
                                     };
-                                    this.filters_changed(cx);
-                                })),
-                        ),
-                ))
-                .child(control_tooltip(
-                    ("filter-regex-tooltip", index),
-                    text(Key::FilterRegex, lang),
-                    ButtonGroup::new(("filter-regex-group", index))
-                        .compact()
-                        .xsmall()
-                        .outline()
-                        .child(
-                            Button::new(("filter-regex", index))
-                                .icon(IconName::Asterisk)
-                                .selected(filter.regex)
-                                .when(filter.regex, |button| button.primary())
-                                .accessibility_label(text(Key::FilterRegex, lang))
-                                .on_click(window.listener_for(
-                                    &regex_app,
-                                    move |this, _, _, cx| {
-                                        this.filters[index].regex = !this.filters[index].regex;
-                                        this.filters_changed(cx);
-                                    },
-                                )),
-                        ),
-                ))
-                .child(control_tooltip(
-                    ("filter-case-tooltip", index),
-                    text(Key::FilterCaseSensitive, lang),
-                    ButtonGroup::new(("filter-case-group", index))
-                        .compact()
-                        .xsmall()
-                        .outline()
-                        .child(
-                            Button::new(("filter-case", index))
-                                .icon(IconName::CaseSensitive)
-                                .selected(filter.case_sensitive)
-                                .when(filter.case_sensitive, |button| button.primary())
-                                .accessibility_label(text(Key::FilterCaseSensitive, lang))
-                                .on_click(window.listener_for(&case_app, move |this, _, _, cx| {
-                                    this.filters[index].case_sensitive =
-                                        !this.filters[index].case_sensitive;
                                     this.filters_changed(cx);
                                 })),
                         ),

@@ -21,6 +21,7 @@ use gpui::*;
 use gpui_kit::component::input::{Copy, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::{AutoScroll, Scrollbar, ScrollbarHandle, ScrollbarMode};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::{GlobalState, Icon, IconName};
 use logd_core::{
@@ -2031,6 +2032,7 @@ impl LogView {
         gutter_w: f32,
         h_scroll: f32,
         palette: theme::Palette,
+        has_filter_descriptions: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2116,10 +2118,16 @@ impl LogView {
             content = content.text_size(px(size));
         }
 
-        if let Some(edited) = edited {
-            content = content.child(edited.clone());
-        } else if row.spans.is_empty() && row.search_spans.is_empty() {
-            content = content.child(row.text.clone());
+        let show_description = has_filter_descriptions && !is_editing;
+        let plain_text = edited
+            .or_else(|| (row.spans.is_empty() && row.search_spans.is_empty()).then_some(&row.text));
+        let styled = if let Some(plain_text) = plain_text {
+            if show_description {
+                Some(StyledText::new(plain_text.clone()))
+            } else {
+                content = content.child(plain_text.clone());
+                None
+            }
         } else {
             let mut runs = Vec::new();
             for span in &row.spans {
@@ -2173,7 +2181,43 @@ impl LogView {
                 )
             }));
             runs.sort_unstable_by_key(|(range, _)| range.start);
-            content = content.child(StyledText::new(row.text.clone()).with_highlights(runs));
+            Some(StyledText::new(row.text.clone()).with_highlights(runs))
+        };
+        if let Some(styled) = styled {
+            content = if show_description {
+                let view = cx.weak_entity();
+                content.child(
+                    InteractiveText::new(("log-filter-description", file_line as usize), styled)
+                        .tooltip(move |_, window, cx| {
+                            // A tooltip uses the current document, not a match result
+                            // cached when this virtual row was painted.
+                            let view = view.upgrade()?;
+                            let view = view.read(cx);
+                            if view.text_selecting || view.selecting || view.editing_line.is_some()
+                            {
+                                return None;
+                            }
+                            let descriptions = view.doc.filter_descriptions_at(file_line);
+                            if descriptions.is_empty() {
+                                return None;
+                            }
+                            let descriptions: Vec<SharedString> =
+                                descriptions.into_iter().map(SharedString::from).collect();
+                            Some(
+                                Tooltip::element(move |_, _| {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .children(descriptions.iter().cloned())
+                                })
+                                .max_w(px(420.))
+                                .build(window, cx),
+                            )
+                        }),
+                )
+            } else {
+                content.child(styled)
+            };
         }
 
         let mut input = Input::new(input)
@@ -2750,6 +2794,9 @@ impl Render for LogView {
             .mode(ScrollbarMode::Always)
             .viewport_bounds(area);
         self.sync_line_inputs(&rows, h_scroll, window, cx);
+        let has_filter_descriptions = self.doc.matcher().filters().iter().any(|filter| {
+            filter.is_active() && !filter.excluding && !filter.description.trim().is_empty()
+        });
         let rendered_rows = rows
             .iter()
             .enumerate()
@@ -2760,6 +2807,7 @@ impl Render for LogView {
                     gutter_w,
                     h_scroll,
                     palette,
+                    has_filter_descriptions,
                     window,
                     cx,
                 )
