@@ -22,10 +22,13 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_kit::component::{h_flex, v_flex, ElementExt as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{
+    h_flex, v_flex, ElementExt as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
+};
 
 use crate::app::{LogdApp, MarkedLogLine};
 use crate::i18n::{text, Key, Language};
+use crate::log_view::LogRowStyle;
 use crate::regex_table::{extract_source, parse_line_range, RecordTable};
 use crate::theme;
 
@@ -574,7 +577,7 @@ impl FilterPanel {
         cx.notify();
     }
 
-    /// On the UI thread, reveal a newly saved rule's group if it was collapsed.
+    /// On the UI thread, expand the destination group for a saved rule.
     pub(crate) fn reveal_group(&mut self, group: &str, cx: &mut Context<Self>) {
         if self.collapsed_groups.remove(group) {
             cx.notify();
@@ -902,12 +905,28 @@ impl MarkPanel {
         let selected = self.selected.contains(&key);
         let app = self.app.clone();
         let arrow_app = self.app.clone();
+        let reveal_app = self.app.clone();
         let remove_panel = cx.entity().downgrade();
         let select_key = key.clone();
         let right_key = key.clone();
         let left_keys = keys.clone();
-        let log_text = mark.text.clone();
         let context_key = key.clone();
+        let (path, file_line) = key.clone();
+        let style = mark
+            .row
+            .as_ref()
+            .map(|row| LogRowStyle::new(row, mark.matcher.filters()));
+        let background = style.as_ref().and_then(LogRowStyle::background);
+        let content = div()
+            .flex_none()
+            .min_w(px(12.))
+            .min_h(px(16.))
+            .whitespace_nowrap()
+            .when_some(style, |el, style| {
+                style
+                    .apply_text(el)
+                    .child(style.styled_text(palette.search_foreground))
+            });
         h_flex()
             .id(("mark-row", index))
             .min_h(px(24.))
@@ -918,8 +937,14 @@ impl MarkPanel {
             .items_center()
             .border_b_1()
             .border_color(palette.border)
-            .when(selected, |row| row.bg(palette.selection))
-            .when(!selected, |row| {
+            .when_some(background, |row, color| row.bg(color))
+            .when(selected && background.is_none(), |row| {
+                row.bg(palette.selection)
+            })
+            .when(selected && background.is_some(), |row| {
+                row.border_color(palette.tab_active_indicator)
+            })
+            .when(!selected && background.is_none(), |row| {
                 row.hover(|row| row.bg(palette.control_hover))
             })
             .on_mouse_down(
@@ -975,7 +1000,15 @@ impl MarkPanel {
                     .whitespace_nowrap()
                     .child((mark.file_line + 1).to_string()),
             )
-            .child(div().flex_none().whitespace_nowrap().child(log_text))
+            .child(
+                content
+                    .id(("mark-log-text", index))
+                    .on_double_click(move |_, _, cx| {
+                        reveal_app
+                            .update(cx, |app, cx| app.reveal_log_line(&path, file_line, cx))
+                            .ok();
+                    }),
+            )
             .context_menu(move |menu, _window, cx| {
                 let remove_app = app.clone();
                 let copy_app = app.clone();
@@ -1032,10 +1065,8 @@ impl Panel for MarkPanel {
         self.current_line
             .as_ref()
             .and_then(|(path, file_line)| {
-                app.marked_lines(cx)
-                    .into_iter()
-                    .find(|mark| &mark.path == path && mark.file_line == *file_line)
-                    .map(|mark| format!("{base} - {}", mark.title))
+                app.marked_line_title(path, *file_line, cx)
+                    .map(|title| format!("{base} - {title}"))
             })
             .unwrap_or_else(|| base.to_string())
     }
@@ -1044,7 +1075,7 @@ impl Panel for MarkPanel {
         let count = self
             .app
             .upgrade()
-            .map(|app| app.read(cx).marked_lines(cx).len())
+            .map(|app| app.read(cx).marked_line_count(cx))
             .unwrap_or_default();
         Some(
             div()
@@ -1091,7 +1122,7 @@ impl Render for MarkPanel {
         let marks = self
             .app
             .upgrade()
-            .map(|app| app.read(cx).marked_lines(cx))
+            .map(|app| app.read(cx).marked_line_previews(cx))
             .unwrap_or_default();
         let keys = Arc::new(
             marks
@@ -1609,9 +1640,7 @@ fn new_regex_page(
                     });
                 if let Some((path, file_line)) = target {
                     if let Some(app) = panel.app.upgrade() {
-                        app.update(cx, |app, cx| {
-                            app.goto_regex_table_line(&path, file_line, cx)
-                        });
+                        app.update(cx, |app, cx| app.reveal_log_line(&path, file_line, cx));
                     }
                 }
             }

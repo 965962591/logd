@@ -5,6 +5,7 @@
 //! the multi-file results panel stays current. Title-bar searches are temporary
 //! and scan every tab.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
@@ -20,6 +21,7 @@ use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::dock::{
     panel_handle, DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, InsertTarget,
+    PanelId,
 };
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::link::Link;
@@ -34,13 +36,13 @@ use gpui_kit::component::{
 use logd_core::{
     fuzzy_score, mine_log_templates, read_template_hits, Encoding, FieldCatalog, FileSource,
     FilterScope, FilterSpec, HighlightMode, LogTemplateReport, LogdFile, MatcherSet,
-    Progress as ScanProgress, Query, RegexHighlight, TatFile, TemplateHit, TemplateHitCursor,
-    TEMPLATE_HIT_PAGE_SIZE,
+    Progress as ScanProgress, Query, RegexHighlight, RenderRow, TatFile, TemplateHit,
+    TemplateHitCursor, TEMPLATE_HIT_PAGE_SIZE,
 };
 
 use crate::i18n::{text, Key, Language};
 use crate::live_log::{LiveLogEvent, LiveLogService};
-use crate::log_view::{filter_keyword, AddFilterFromSelection, Loaded, LogView};
+use crate::log_view::{filter_keyword, AddFilterFromSelection, Loaded, LogView, MarkAdded};
 use crate::theme;
 use crate::ui::dock::{
     logd_dock_area, register_logd_panels, FilterDragPreview, FilterPanel, LogPanel,
@@ -123,12 +125,11 @@ impl Drop for TemplateJob {
 
 /// A line shown in the Mark dock. The path and file-line pair remains stable
 /// when the log's filtered view changes.
-#[derive(Clone)]
 pub(crate) struct MarkedLogLine {
     pub path: PathBuf,
-    pub title: String,
     pub file_line: u64,
-    pub text: String,
+    pub row: Option<RenderRow>,
+    pub matcher: Arc<MatcherSet>,
 }
 
 #[derive(Clone)]
@@ -397,6 +398,7 @@ pub struct LogdApp {
     open_log_task: Option<Task<()>>,
     active: usize,
     filters: Vec<FilterSpec>,
+    inactive_mark_matchers: RefCell<Vec<(Encoding, Arc<MatcherSet>)>>,
     search_query: String,
     search_keywords: Vec<String>,
     fuzzy_search_enabled: bool,
@@ -686,6 +688,7 @@ impl LogdApp {
             open_log_task: None,
             active: 0,
             filters: Vec::new(),
+            inactive_mark_matchers: RefCell::default(),
             search_query: String::new(),
             search_keywords: Vec::new(),
             fuzzy_search_enabled,
@@ -970,12 +973,12 @@ impl LogdApp {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("tat"))
         {
-            self.load_tat(path, cx);
+            self.load_tat(path, window, cx);
         } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("logd"))
         {
-            self.load_logd(path, cx);
+            self.load_logd(path, window, cx);
         } else {
             self.open_log(path, window, cx);
         }
@@ -1340,6 +1343,10 @@ impl LogdApp {
             },
         )
         .detach();
+        cx.subscribe_in(view, window, |this, _, _: &MarkAdded, window, cx| {
+            this.show_mark_panel(true, window, cx);
+        })
+        .detach();
         cx.observe(view, |this, view, cx| {
             if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.view == view) {
                 if tab
@@ -1355,7 +1362,7 @@ impl LogdApp {
                 view.update(cx, LogView::prepare_filter_match_position);
             }
             this.search_results_panel.update(cx, |_, cx| cx.notify());
-            this.mark_panel.update(cx, |_, cx| cx.notify());
+            this.notify_marks(cx);
             cx.notify();
         })
         .detach();
@@ -1363,6 +1370,10 @@ impl LogdApp {
 
     fn notify_search_results(&self, cx: &mut App) {
         self.search_results_panel.update(cx, |_, cx| cx.notify());
+    }
+
+    fn notify_marks(&self, cx: &mut App) {
+        self.mark_panel.update(cx, |_, cx| cx.notify());
     }
 
     fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1401,19 +1412,12 @@ impl LogdApp {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            _ = window.update(|_, cx| {
+            _ = window.update(|window, cx| {
                 _ = this.update(cx, |this, cx| {
                     if path.extension().is_some_and(|ext| {
                         ext.eq_ignore_ascii_case("tat") || ext.eq_ignore_ascii_case("logd")
                     }) {
-                        if path
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("logd"))
-                        {
-                            this.load_logd(&path, cx);
-                        } else {
-                            this.load_tat(&path, cx);
-                        }
+                        this.open_path(&path, window, cx);
                     } else {
                         this.status = Some(format!(
                             "{}: .logd / .tat",
@@ -1545,6 +1549,7 @@ impl LogdApp {
         if !self.tabs.is_empty() {
             self.tab_scroll.scroll_to_item(self.active);
         }
+        self.notify_marks(cx);
         self.notify_search_results(cx);
         cx.notify();
     }
@@ -1570,12 +1575,14 @@ impl LogdApp {
     fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
         self.tabs.clear();
         self.active = 0;
+        self.notify_marks(cx);
         self.notify_log_templates(cx);
         self.notify_search_results(cx);
         cx.notify();
     }
 
     fn restore_active_path(&mut self, active_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.notify_marks(cx);
         if self.tabs.is_empty() {
             self.active = 0;
             self.notify_search_results(cx);
@@ -1614,6 +1621,7 @@ impl LogdApp {
             .and_then(|path| self.tabs.iter().position(|tab| &tab.path == path))
             .unwrap_or(insertion);
         self.tab_scroll.scroll_to_item(self.active);
+        self.notify_marks(cx);
         self.notify_search_results(cx);
         cx.notify();
     }
@@ -1629,26 +1637,29 @@ impl LogdApp {
         if !self.search_query.is_empty() {
             self.search_navigation = Some((self.tabs[tab_index].path.clone(), file_line));
         }
-        self.set_active(tab_index, cx);
-        let view = self.tabs[tab_index].view.clone();
-        view.update(cx, |view, cx| view.reveal_search_result(file_line, cx));
+        self.reveal_tab_line(tab_index, file_line, cx);
     }
 
-    pub(crate) fn goto_regex_table_line(
-        &mut self,
-        path: &Path,
-        file_line: u64,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn reveal_log_line(&mut self, path: &Path, file_line: u64, cx: &mut Context<Self>) {
         let Some(tab_index) = self.tabs.iter().position(|tab| tab.path == path) else {
             return;
         };
-        self.set_active(tab_index, cx);
+        if file_line >= self.tabs[tab_index].view.read(cx).doc().total_file_lines() {
+            return;
+        }
+        self.reveal_tab_line(tab_index, file_line, cx);
+    }
+
+    fn reveal_tab_line(&mut self, tab_index: usize, file_line: u64, cx: &mut Context<Self>) {
+        if self.active != tab_index {
+            self.set_active(tab_index, cx);
+        }
         let view = self.tabs[tab_index].view.clone();
         view.update(cx, |view, cx| view.reveal_search_result(file_line, cx));
     }
 
     fn filters_changed(&mut self, cx: &mut Context<Self>) {
+        self.inactive_mark_matchers.get_mut().clear();
         let effective = self.template_filters();
         for tab in &mut self.tabs {
             if tab.template_filtered
@@ -1673,6 +1684,7 @@ impl LogdApp {
                 tab.view.update(cx, |view, _| view.mark_dirty());
             }
         }
+        self.notify_marks(cx);
         let has_search = !self.search_query.is_empty();
         self.search_results_panel.update(cx, |panel, cx| {
             if !has_search {
@@ -1795,8 +1807,8 @@ impl LogdApp {
             .update(cx, |picker, cx| picker.clear_value(window, cx));
         self.filter_back
             .update(cx, |picker, cx| picker.clear_value(window, cx));
-        window.focus(&self.filter_text.read(cx).focus_handle(cx), cx);
         self.show_filter_panel(true, window, cx);
+        window.focus(&self.filter_text.read(cx).focus_handle(cx), cx);
     }
 
     fn begin_add_filter_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1990,14 +2002,17 @@ impl LogdApp {
             cx.notify();
             return;
         }
+        if editing.is_none_or(|index| self.filters[index].group.trim() != draft.group) {
+            self.filter_panel
+                .update(cx, |panel, cx| panel.reveal_group(&draft.group, cx));
+        }
         if let Some(index) = editing {
             self.filters[index] = draft;
             self.selected_filter = Some(index);
         } else {
-            self.filter_panel
-                .update(cx, |panel, cx| panel.reveal_group(&draft.group, cx));
             self.filters.push(draft);
             self.selected_filter = Some(self.filters.len() - 1);
+            self.show_filter_panel(true, window, cx);
         }
         self.close_filter_editor();
         self.filter_text
@@ -2168,7 +2183,7 @@ impl LogdApp {
         cx.notify();
     }
 
-    fn load_tat(&mut self, path: &Path, cx: &mut Context<Self>) {
+    fn load_tat(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         match TatFile::load(path) {
             Ok(tat) => {
                 self.filters = tat.filters;
@@ -2185,6 +2200,9 @@ impl LogdApp {
                 self.filters_changed(cx);
                 self.saved_filters = self.filters.clone();
                 self.saved_show_only_filtered = self.show_only_filtered;
+                if !self.filters.is_empty() {
+                    self.show_filter_panel(true, window, cx);
+                }
             }
             Err(error) => {
                 self.status = Some(format!(".tat: {error:#}"));
@@ -2193,7 +2211,7 @@ impl LogdApp {
         }
     }
 
-    fn load_logd(&mut self, path: &Path, cx: &mut Context<Self>) {
+    fn load_logd(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         match LogdFile::load(path) {
             Ok(file) => {
                 self.filters = file.filters;
@@ -2208,6 +2226,9 @@ impl LogdApp {
                 self.filters_changed(cx);
                 self.saved_filters = self.filters.clone();
                 self.saved_show_only_filtered = self.show_only_filtered;
+                if !self.filters.is_empty() {
+                    self.show_filter_panel(true, window, cx);
+                }
             }
             Err(error) => {
                 self.status = Some(format!(".logd: {error:#}"));
@@ -2455,12 +2476,13 @@ impl LogdApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.filter_panel
-            .update(cx, |panel, cx| panel.set_visible(show, cx));
-        self.normalize_hidden_dock_panels(window, cx);
-        let dock_area = self.dock_area.clone();
-        self.schedule_layout_save(&dock_area, window, cx);
-        cx.notify();
+        let changed = self.filter_panel.read(cx).visible() != show;
+        if changed {
+            self.filter_panel
+                .update(cx, |panel, cx| panel.set_visible(show, cx));
+        }
+        let id = panel_handle(self.filter_panel.clone()).panel_id(cx);
+        self.finish_tool_panel_visibility(id, show, changed, window, cx);
     }
 
     pub(crate) fn show_search_results(
@@ -2483,29 +2505,114 @@ impl LogdApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.mark_panel
-            .update(cx, |panel, cx| panel.set_visible(show, cx));
-        self.normalize_hidden_dock_panels(window, cx);
-        let dock_area = self.dock_area.clone();
-        self.schedule_layout_save(&dock_area, window, cx);
-        cx.notify();
+        let changed = self.mark_panel.read(cx).visible() != show;
+        if changed {
+            self.mark_panel
+                .update(cx, |panel, cx| panel.set_visible(show, cx));
+        }
+        let id = panel_handle(self.mark_panel.clone()).panel_id(cx);
+        self.finish_tool_panel_visibility(id, show, changed, window, cx);
     }
 
-    pub(crate) fn marked_lines(&self, cx: &App) -> Vec<MarkedLogLine> {
+    fn finish_tool_panel_visibility(
+        &mut self,
+        panel: PanelId,
+        show: bool,
+        changed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if changed {
+            self.normalize_hidden_dock_panels(window, cx);
+            self.schedule_layout_save(&self.dock_area.clone(), window, cx);
+            cx.notify();
+        }
+        if show {
+            self.dock_area.update(cx, |dock, cx| {
+                // A visible flag alone does not display an inactive tab or a
+                // panel in a collapsed outer dock. Reveal it where it sits.
+                let Some((placement, node)) = [
+                    DockPlacement::Center,
+                    DockPlacement::Left,
+                    DockPlacement::Right,
+                    DockPlacement::Bottom,
+                ]
+                .into_iter()
+                .find_map(|placement| {
+                    let node = dock.layout(placement)?.find_panel_node(panel)?;
+                    Some((placement, node))
+                }) else {
+                    return;
+                };
+                if dock.zoomed_group().is_some_and(|zoomed| zoomed != node) {
+                    dock.set_zoomed_out(window, cx);
+                }
+                if placement != DockPlacement::Center && !dock.is_dock_open(placement) {
+                    dock.toggle_dock(placement, window, cx);
+                }
+                dock.select_panel(panel, window, cx);
+            });
+        }
+    }
+
+    pub(crate) fn marked_line_count(&self, cx: &App) -> usize {
         self.tabs
             .iter()
-            .flat_map(|tab| {
-                let view = tab.view.read(cx);
-                view.marked_lines()
-                    .into_iter()
-                    .map(move |file_line| MarkedLogLine {
-                        path: tab.path.clone(),
-                        title: tab.title.clone(),
-                        file_line,
-                        text: view.doc().line_text(file_line).unwrap_or_default(),
-                    })
-            })
-            .collect()
+            .map(|tab| tab.view.read(cx).marked_lines().len())
+            .sum()
+    }
+
+    pub(crate) fn marked_line_title(&self, path: &Path, file_line: u64, cx: &App) -> Option<&str> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.path == path && tab.view.read(cx).is_marked(file_line))
+            .map(|tab| tab.title.as_str())
+    }
+
+    pub(crate) fn marked_line_previews(&self, cx: &App) -> Vec<MarkedLogLine> {
+        let mut previews = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let view = tab.view.read(cx);
+            let lines = view.marked_lines();
+            if lines.len() == 0 {
+                continue;
+            }
+            let matcher = self.mark_matcher_for_tab(index, view);
+            previews.extend(lines.map(|file_line| MarkedLogLine {
+                path: tab.path.clone(),
+                file_line,
+                row: view.marked_row(file_line, &matcher),
+                matcher: matcher.clone(),
+            }));
+        }
+        previews
+    }
+
+    fn mark_matcher_for_tab(&self, index: usize, view: &LogView) -> Arc<MatcherSet> {
+        let matcher = view.doc().matcher();
+        if index == self.active
+            || (!view.is_dirty()
+                && !matcher
+                    .filters()
+                    .iter()
+                    .any(|filter| filter.is_active() && filter.scope == FilterScope::CurrentFile))
+        {
+            return matcher.clone();
+        }
+        // An inactive tab may retain filters from when it was active, or its
+        // scan may be deferred. Match only marked rows using current all-file
+        // rules, without replacing the tab's scan or navigation state.
+        let encoding = view.doc().encoding();
+        let mut cached = self.inactive_mark_matchers.borrow_mut();
+        if let Some((_, matcher)) = cached.iter().find(|(enc, _)| *enc == encoding) {
+            return matcher.clone();
+        }
+        let matcher = Arc::new(
+            MatcherSet::new(self.filters_for_tab(index), encoding)
+                .unwrap_or_else(|_| MatcherSet::empty()),
+        );
+        cached.push((encoding, matcher.clone()));
+        matcher
     }
 
     pub(crate) fn unmark_lines(&mut self, lines: &[(PathBuf, u64)], cx: &mut Context<Self>) {
@@ -2527,14 +2634,17 @@ impl LogdApp {
 
     pub(crate) fn copy_marked_lines(&self, lines: &[(PathBuf, u64)], cx: &mut Context<Self>) {
         let output = self
-            .marked_lines(cx)
-            .into_iter()
-            .filter(|mark| {
-                lines
-                    .iter()
-                    .any(|(path, file_line)| path == &mark.path && *file_line == mark.file_line)
+            .tabs
+            .iter()
+            .flat_map(|tab| {
+                let view = tab.view.read(cx);
+                view.marked_lines().filter_map(move |file_line| {
+                    lines
+                        .iter()
+                        .any(|(path, line)| path == &tab.path && *line == file_line)
+                        .then(|| view.doc().line_text(file_line).unwrap_or_default())
+                })
             })
-            .map(|mark| mark.text)
             .collect::<Vec<_>>()
             .join("\n");
         if !output.is_empty() {
@@ -4387,7 +4497,6 @@ impl LogdApp {
             filters,
             selected,
             editor_open,
-            creating_filter,
             editor_text,
             editor_capture_group,
             editor_number_ordinals,
@@ -4416,7 +4525,6 @@ impl LogdApp {
                 state.filters.clone(),
                 state.selected_filter,
                 state.filter_editor_open,
-                state.editing_filter.is_none(),
                 state.filter_text.clone(),
                 state.filter_capture_group.clone(),
                 state.filter_number_ordinals.clone(),
@@ -4516,7 +4624,7 @@ impl LogdApp {
                         })
                         .child(Input::new(&editor_description).small())
                         .child(Input::new(&editor_group).small())
-                        .when(creating_filter && groups.iter().any(|(name, _)| !name.is_empty()), |form| {
+                        .when(groups.iter().any(|(name, _)| !name.is_empty()), |form| {
                             form.child(
                                 v_flex().gap_1()
                                     .child(div().text_color(palette.muted).child(text(Key::FilterExistingGroups, lang)))

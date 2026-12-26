@@ -778,11 +778,15 @@ impl Document {
         let mut line_buf = Vec::with_capacity(1);
         self.index.line_spans(data, file_line, 1, &mut line_buf);
         let &(start, end) = line_buf.first()?;
+        Some(self.line_slice(start, end))
+    }
+
+    fn line_slice(&self, start: u64, end: u64) -> &[u8] {
         let mut start = start as usize;
         if start == 0 {
             start = self.source.bom_len().min(end as usize);
         }
-        Some(&data[start..end as usize])
+        &self.source.data()[start..end as usize]
     }
 
     /// 按**文件行号**跳转，两种视图下都好用。
@@ -804,6 +808,25 @@ impl Document {
     /// 当前视口应该画的那些行。每帧调用。
     pub fn rows(&self) -> Vec<RenderRow> {
         self.rows_with_search_highlighter(None)
+    }
+
+    /// Prepare one original line, even when hidden by the viewport's filters
+    /// or folds. The caller may provide current styles for a tab whose scan
+    /// is deferred; this never changes its hits, folds, or scroll position.
+    pub fn row_at_file_line(
+        &self,
+        file_line: u64,
+        matcher: &MatcherSet,
+        search_highlighter: Option<&MatcherSet>,
+    ) -> Option<RenderRow> {
+        Some(self.make_row(
+            file_line,
+            self.line_bytes(file_line)?,
+            matcher,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            search_highlighter,
+        ))
     }
 
     pub fn rows_with_search_highlighter(
@@ -837,8 +860,8 @@ impl Document {
                     for (offset, &(s, e)) in line_buf.iter().enumerate() {
                         out.push(self.make_row(
                             file_line + offset as u64,
-                            s,
-                            e,
+                            self.line_slice(s, e),
+                            &self.matcher,
                             &mut spans,
                             &mut search_spans,
                             search_highlighter,
@@ -853,8 +876,8 @@ impl Document {
                 for (i, &(s, e)) in line_buf.iter().enumerate() {
                     out.push(self.make_row(
                         first + i as u64,
-                        s,
-                        e,
+                        self.line_slice(s, e),
+                        &self.matcher,
                         &mut spans,
                         &mut search_spans,
                         search_highlighter,
@@ -868,22 +891,15 @@ impl Document {
     fn make_row(
         &self,
         file_line: u64,
-        start: u64,
-        end: u64,
+        raw: &[u8],
+        matcher: &MatcherSet,
         spans: &mut Vec<Span>,
         search_spans: &mut Vec<Span>,
         search_highlighter: Option<&MatcherSet>,
     ) -> RenderRow {
-        let data = self.source.data();
-        let mut s = start as usize;
-        // 第一行的原始切片含 BOM，别把它画出来
-        if s == 0 {
-            s = self.source.bom_len().min(end as usize);
-        }
-        let raw = &data[s..end as usize];
         let enc = self.encoding;
 
-        if self.matcher.is_noop() && search_highlighter.is_none_or(MatcherSet::is_noop) {
+        if matcher.is_noop() && search_highlighter.is_none_or(MatcherSet::is_noop) {
             let line = prepare_plain(raw, enc, self.max_render_bytes);
             return RenderRow {
                 file_line,
@@ -895,7 +911,7 @@ impl Document {
             };
         }
 
-        let verdict = self.matcher.analyze(raw, spans);
+        let verdict = matcher.analyze(raw, spans);
         search_spans.clear();
         if let Some(highlighter) = search_highlighter {
             highlighter.analyze(raw, search_spans);
@@ -988,6 +1004,70 @@ mod tests {
         assert_eq!(d.line_text(10).as_deref(), Some("0010 TARGET payload"));
         assert_eq!(d.viewport().anchor_line(), 0);
         assert_eq!(d.line_text(1000), None);
+    }
+
+    #[test]
+    fn file_line_preview_tracks_filter_and_search_styles_without_changing_view() {
+        let mut d = doc_from("\u{feff}中文 tag CWV:520 尾部 520\r\nvisible\n", 10., 30.);
+        let mut filters = vec![
+            FilterSpec {
+                text: "tag".into(),
+                mode: HighlightMode::Line,
+                back: Some(0x336699),
+                ..Default::default()
+            },
+            FilterSpec {
+                text: r"CWV:(\d+)".into(),
+                regex: true,
+                regex_highlight: RegexHighlight::CaptureIndex(1),
+                ..Default::default()
+            },
+        ];
+        let matcher = Arc::new(MatcherSet::new(filters.clone(), Encoding::Utf8).unwrap());
+        d.set_matcher(matcher.clone());
+        let search = MatcherSet::new(
+            vec![FilterSpec {
+                text: "520".into(),
+                mode: HighlightMode::Field,
+                ..Default::default()
+            }],
+            Encoding::Utf8,
+        )
+        .unwrap();
+        let viewport = d.rows_with_search_highlighter(Some(&search));
+        let row = d.row_at_file_line(0, &matcher, Some(&search)).unwrap();
+        assert_eq!(row, viewport[0]);
+        assert!(row.text.starts_with("中文"));
+        assert_eq!(row.line_filter, Some(0));
+        assert_eq!(row.spans.len(), 1);
+        assert_eq!(row.spans[0].start, row.text.find("520").unwrap());
+        assert_eq!(row.search_spans.len(), 2);
+
+        // A marked line can be hidden by the cached results of an inactive tab.
+        d.set_matches(Some(Arc::new(vec![1])));
+        d.set_show_only_filtered(true);
+        assert_eq!(d.top_file_line(), Some(1));
+        let no_search = d.row_at_file_line(0, &matcher, None).unwrap();
+        assert_eq!(no_search.spans, row.spans);
+        assert!(no_search.search_spans.is_empty());
+
+        for filter in &mut filters {
+            filter.enabled = false;
+        }
+        let disabled = MatcherSet::new(filters, Encoding::Utf8).unwrap();
+        let no_filter = d.row_at_file_line(0, &disabled, Some(&search)).unwrap();
+        assert_eq!(no_filter.line_filter, None);
+        assert!(no_filter.spans.is_empty());
+        assert_eq!(no_filter.search_spans, row.search_spans);
+        let plain = d.row_at_file_line(0, &disabled, None).unwrap();
+        assert_eq!(plain.text, row.text);
+        assert!(plain.search_spans.is_empty());
+        assert!(d.row_at_file_line(2, &disabled, None).is_none());
+        assert!(Arc::ptr_eq(d.matcher(), &matcher));
+        assert_eq!(d.matched_lines().unwrap().as_ref(), &[1]);
+        assert_eq!(d.top_file_line(), Some(1));
+        assert_eq!(d.pinned_file_line(), None);
+        assert!(d.show_only_filtered());
     }
 
     #[test]

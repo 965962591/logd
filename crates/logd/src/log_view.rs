@@ -124,6 +124,7 @@ struct IncrementalRefreshResults {
 }
 
 pub(crate) struct AddFilterFromSelection(pub(crate) String);
+pub(crate) struct MarkAdded;
 
 #[derive(Clone, Copy)]
 struct FilterNavigation {
@@ -451,8 +452,17 @@ impl LogView {
 
     /// Return the marked file lines in stable file order. File lines, rather
     /// than filtered view rows, keep marks valid while filters change.
-    pub fn marked_lines(&self) -> Vec<u64> {
-        self.marked_lines.iter().copied().collect()
+    pub fn marked_lines(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.marked_lines.iter().copied()
+    }
+
+    pub fn is_marked(&self, file_line: u64) -> bool {
+        self.marked_lines.contains(&file_line)
+    }
+
+    pub fn marked_row(&self, file_line: u64, matcher: &MatcherSet) -> Option<RenderRow> {
+        self.doc
+            .row_at_file_line(file_line, matcher, Some(&self.search_highlighter))
     }
 
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
@@ -476,7 +486,9 @@ impl LogView {
     }
 
     fn toggle_mark(&mut self, file_line: u64, cx: &mut Context<Self>) {
-        if !self.marked_lines.insert(file_line) {
+        if self.marked_lines.insert(file_line) {
+            cx.emit(MarkAdded);
+        } else {
             self.marked_lines.remove(&file_line);
         }
         cx.notify();
@@ -2037,8 +2049,8 @@ impl LogView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let filters = self.doc.matcher().filters();
-        let line_spec = row.line_filter.and_then(|i| filters.get(i));
-        let row_font_size = filter_font_size_for_row(row, filters);
+        let style = LogRowStyle::new(row, filters);
+        let row_font_size = style.font_size();
         let result_selected = self.result_selection.contains(row.file_line)
             && self.doc.is_display_result(row.file_line);
         let selected = result_selected
@@ -2104,19 +2116,7 @@ impl LogView {
                     - h_scroll
             });
 
-        let mut content = div()
-            .flex_none()
-            .ml(px(-h_scroll))
-            .when_some(line_spec.and_then(|f| f.fore), |el, c| {
-                el.text_color(theme::c(c))
-            })
-            .when(line_spec.is_some_and(|f| f.bold), |el| {
-                el.font_weight(FontWeight::BOLD)
-            })
-            .when(line_spec.is_some_and(|f| f.italic), |el| el.italic());
-        if let Some(size) = row_font_size {
-            content = content.text_size(px(size));
-        }
+        let mut content = style.apply_text(div().flex_none().ml(px(-h_scroll)));
 
         let show_description = has_filter_descriptions && !is_editing;
         let plain_text = edited
@@ -2129,59 +2129,7 @@ impl LogView {
                 None
             }
         } else {
-            let mut runs = Vec::new();
-            for span in &row.spans {
-                let Some(filter) = filters.get(span.filter) else {
-                    continue;
-                };
-                let style = HighlightStyle {
-                    color: filter
-                        .fore
-                        .map(|color| Hsla::from(theme::c(color)))
-                        .or_else(|| {
-                            (filter.regex
-                                && !filter.regex_highlight.is_full_match()
-                                && filter.back.is_none()
-                                && !filter.bold
-                                && !filter.italic)
-                                .then_some(palette.search_foreground)
-                        }),
-                    background_color: filter.back.map(|color| Hsla::from(theme::c(color))),
-                    font_weight: filter.bold.then_some(FontWeight::BOLD),
-                    font_style: filter.italic.then_some(FontStyle::Italic),
-                    ..Default::default()
-                };
-                let mut start = span.start;
-                for search in &row.search_spans {
-                    if search.end <= start {
-                        continue;
-                    }
-                    if search.start >= span.end {
-                        break;
-                    }
-                    if start < search.start {
-                        runs.push((start..search.start.min(span.end), style.clone()));
-                    }
-                    start = start.max(search.end);
-                    if start >= span.end {
-                        break;
-                    }
-                }
-                if start < span.end {
-                    runs.push((start..span.end, style));
-                }
-            }
-            runs.extend(row.search_spans.iter().map(|span| {
-                (
-                    span.start..span.end,
-                    HighlightStyle {
-                        color: Some(palette.search_foreground),
-                        ..Default::default()
-                    },
-                )
-            }));
-            runs.sort_unstable_by_key(|(range, _)| range.start);
-            Some(StyledText::new(row.text.clone()).with_highlights(runs))
+            Some(style.styled_text(palette.search_foreground))
         };
         if let Some(styled) = styled {
             content = if show_description {
@@ -2323,7 +2271,7 @@ impl LogView {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .when_some(line_spec.and_then(|f| f.back), |el, c| el.bg(theme::c(c)))
+            .when_some(style.background(), |el, color| el.bg(color))
             .when(fold_range.is_some(), |el| {
                 el.bg(palette.fold_indicator.opacity(0.16))
             })
@@ -2656,16 +2604,167 @@ impl Focusable for LogView {
     }
 }
 
-fn filter_font_size_for_row(row: &RenderRow, filters: &[FilterSpec]) -> Option<f32> {
-    row.line_filter
-        .and_then(|index| filters.get(index))
-        .and_then(|filter| filter.font_size)
-        .or_else(|| {
-            row.spans
-                .iter()
-                .find_map(|span| filters.get(span.filter)?.font_size)
-        })
-        .map(f32::from)
+/// Shared by the viewport and marked-line previews so both paint the same
+/// decoded text and resolve overlapping search and filter highlights alike.
+pub(crate) struct LogRowStyle<'a> {
+    row: &'a RenderRow,
+    filters: &'a [FilterSpec],
+}
+
+impl<'a> LogRowStyle<'a> {
+    pub(crate) fn new(row: &'a RenderRow, filters: &'a [FilterSpec]) -> Self {
+        Self { row, filters }
+    }
+
+    fn line_spec(&self) -> Option<&FilterSpec> {
+        self.row
+            .line_filter
+            .and_then(|index| self.filters.get(index))
+    }
+
+    pub(crate) fn background(&self) -> Option<Rgba> {
+        self.line_spec()?.back.map(theme::c)
+    }
+
+    fn font_size(&self) -> Option<f32> {
+        self.line_spec()
+            .and_then(|filter| filter.font_size)
+            .or_else(|| {
+                self.row
+                    .spans
+                    .iter()
+                    .find_map(|span| self.filters.get(span.filter)?.font_size)
+            })
+            .map(f32::from)
+    }
+
+    pub(crate) fn apply_text(&self, content: Div) -> Div {
+        let line_spec = self.line_spec();
+        content
+            .when_some(line_spec.and_then(|f| f.fore), |el, c| {
+                el.text_color(theme::c(c))
+            })
+            .when(line_spec.is_some_and(|f| f.bold), |el| {
+                el.font_weight(FontWeight::BOLD)
+            })
+            .when(line_spec.is_some_and(|f| f.italic), |el| el.italic())
+            .when_some(self.font_size(), |el, size| el.text_size(px(size)))
+    }
+
+    pub(crate) fn styled_text(&self, search_foreground: Hsla) -> StyledText {
+        StyledText::new(self.row.text.clone()).with_highlights(self.highlights(search_foreground))
+    }
+
+    fn highlights(&self, search_foreground: Hsla) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+        let Self { row, filters } = self;
+        let mut runs = Vec::new();
+        for span in &row.spans {
+            let Some(filter) = filters.get(span.filter) else {
+                continue;
+            };
+            let style = HighlightStyle {
+                color: filter
+                    .fore
+                    .map(|color| Hsla::from(theme::c(color)))
+                    .or_else(|| {
+                        (filter.regex
+                            && !filter.regex_highlight.is_full_match()
+                            && filter.back.is_none()
+                            && !filter.bold
+                            && !filter.italic)
+                            .then_some(search_foreground)
+                    }),
+                background_color: filter.back.map(|color| Hsla::from(theme::c(color))),
+                font_weight: filter.bold.then_some(FontWeight::BOLD),
+                font_style: filter.italic.then_some(FontStyle::Italic),
+                ..Default::default()
+            };
+            let mut start = span.start;
+            for search in &row.search_spans {
+                if search.end <= start {
+                    continue;
+                }
+                if search.start >= span.end {
+                    break;
+                }
+                if start < search.start {
+                    runs.push((start..search.start.min(span.end), style.clone()));
+                }
+                start = start.max(search.end);
+                if start >= span.end {
+                    break;
+                }
+            }
+            if start < span.end {
+                runs.push((start..span.end, style));
+            }
+        }
+        runs.extend(row.search_spans.iter().map(|span| {
+            (
+                span.start..span.end,
+                HighlightStyle {
+                    color: Some(search_foreground),
+                    ..Default::default()
+                },
+            )
+        }));
+        runs.sort_unstable_by_key(|(range, _)| range.start);
+        runs
+    }
+}
+
+#[cfg(test)]
+mod row_style_tests {
+    use super::{theme, Hsla, LogRowStyle, RenderRow};
+    use logd_core::{FilterSpec, RegexHighlight, Span};
+
+    #[test]
+    fn clearing_search_restores_overlapping_capture_style() {
+        let color = |rgb| Hsla::from(theme::c(rgb));
+        let search = color(0x5599dd);
+        let capture = color(0x996633);
+        let filters = [FilterSpec {
+            fore: Some(0x996633),
+            regex: true,
+            regex_highlight: RegexHighlight::CaptureIndex(1),
+            ..Default::default()
+        }];
+        let mut row = RenderRow {
+            file_line: 0,
+            text: "中文 520".into(),
+            truncated: false,
+            line_filter: None,
+            spans: vec![Span {
+                start: 7,
+                end: 10,
+                filter: 0,
+            }],
+            search_spans: vec![Span {
+                start: 8,
+                end: 9,
+                filter: 0,
+            }],
+        };
+        let ranges_and_colors = |row: &RenderRow| {
+            LogRowStyle::new(row, &filters)
+                .highlights(search)
+                .into_iter()
+                .map(|(range, style)| (row.text[range].to_string(), style.color))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ranges_and_colors(&row),
+            [
+                ("5".into(), Some(capture)),
+                ("2".into(), Some(search)),
+                ("0".into(), Some(capture)),
+            ]
+        );
+        row.search_spans.clear();
+        assert_eq!(ranges_and_colors(&row), [("520".into(), Some(capture))]);
+        row.spans.clear();
+        assert!(ranges_and_colors(&row).is_empty());
+    }
 }
 
 impl Render for LogView {
@@ -2722,7 +2821,8 @@ impl Render for LogView {
                         .map(String::as_str)
                         .unwrap_or(&row.text)
                 };
-                let font_size = filter_font_size_for_row(row, self.doc.matcher().filters())
+                let font_size = LogRowStyle::new(row, self.doc.matcher().filters())
+                    .font_size()
                     .unwrap_or(self.font_size);
                 text.chars()
                     .map(|ch| if ch.is_ascii() { 0.62 } else { 1.0 })
@@ -3128,6 +3228,7 @@ impl Render for LogView {
 }
 
 impl EventEmitter<AddFilterFromSelection> for LogView {}
+impl EventEmitter<MarkAdded> for LogView {}
 
 #[derive(Clone, Copy)]
 enum FoldMenuAction {
