@@ -207,7 +207,7 @@ cargo build --locked --release -p logd
 | --- | --- |
 | `LOGD_ADB_PATH` | 指向自定义 `adb` 可执行文件。默认使用程序内置的 ADB。 |
 | `LOGD_LANG` | 指定启动语言，例如 `zh-CN` 或 `en-US`。 |
-| `LOGD_NO_AUTOUPDATE` | 设定后跳过启动时的自动更新。 |
+| `LOGD_NO_AUTOUPDATE` | 设定后跳过启动时的更新检查；仍可在「关于」里手动检查。 |
 
 ## 发布与维护
 

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
@@ -49,6 +49,7 @@ use crate::ui::dock::{
     LogTemplatesPanel, MarkPanel, RegexTablePanel, SearchResultsPanel,
 };
 use crate::ui::title_bar;
+use crate::updater::{UpdateEvent, UpdateStatus};
 
 struct Tab {
     view: Entity<LogView>,
@@ -151,30 +152,30 @@ const GITHUB_REPOSITORY: &str = "https://github.com/965962591/logd";
 const CONTACT_EMAIL: &str = "barrymchen@gmail.com";
 
 struct UpdateDialog {
+    app: WeakEntity<LogdApp>,
     language: Language,
-    sender: Sender<crate::updater::ManualUpdateEvent>,
-    receiver: Receiver<crate::updater::ManualUpdateEvent>,
+    sender: Sender<UpdateEvent>,
+    receiver: Receiver<UpdateEvent>,
     status: UpdateStatus,
 }
 
-enum UpdateStatus {
-    Idle,
-    Checking,
-    Available(crate::updater::ManualRelease),
-    Downloading {
-        version: String,
-        downloaded: u64,
-        total: u64,
-    },
-    UpToDate,
-    Error(String),
-    Restarting,
+impl UpdateStatus {
+    fn status_action(&self) -> Option<Key> {
+        match self {
+            Self::Available(_) | Self::Downloading { .. } | Self::DownloadFailed { .. } => {
+                Some(Key::InstallUpdate)
+            }
+            Self::Ready { .. } | Self::Restarting => Some(Key::RestartUpdate),
+            _ => None,
+        }
+    }
 }
 
 impl UpdateDialog {
-    fn new(language: Language) -> Self {
+    fn new(app: WeakEntity<LogdApp>, language: Language) -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
         Self {
+            app,
             language,
             sender,
             receiver,
@@ -182,168 +183,157 @@ impl UpdateDialog {
         }
     }
 
-    fn check(&mut self) {
-        if matches!(
+    fn check(&mut self, cx: &mut Context<Self>) {
+        if !matches!(
             self.status,
-            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Restarting
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::CheckFailed(_)
         ) {
             return;
         }
         self.status = UpdateStatus::Checking;
-        crate::updater::check_manual_update(self.sender.clone());
+        crate::updater::check_for_update(self.sender.clone());
+        Self::watch_events(cx);
     }
 
-    fn download(&mut self) {
-        let UpdateStatus::Available(release) = &self.status else {
-            return;
+    fn download(&mut self, cx: &mut Context<Self>) {
+        let release = match &self.status {
+            UpdateStatus::Available(release) | UpdateStatus::DownloadFailed { release, .. } => {
+                release.clone()
+            }
+            _ => return,
         };
-        let release = release.clone();
         self.status = UpdateStatus::Downloading {
-            version: release.version.clone(),
+            release: release.clone(),
             downloaded: 0,
             total: release.size,
         };
-        crate::updater::download_and_restart(release, self.sender.clone());
+        crate::updater::download_update(release, self.sender.clone());
+        Self::watch_events(cx);
     }
 
-    fn poll(&mut self) -> bool {
-        let mut restarting = false;
-        while let Ok(event) = self.receiver.try_recv() {
-            match event {
-                crate::updater::ManualUpdateEvent::Available(release) => {
-                    self.status = UpdateStatus::Available(release)
-                }
-                crate::updater::ManualUpdateEvent::UpToDate => self.status = UpdateStatus::UpToDate,
-                crate::updater::ManualUpdateEvent::Progress { downloaded, total } => {
-                    let version = match &self.status {
-                        UpdateStatus::Downloading { version, .. } => version.clone(),
-                        _ => String::new(),
-                    };
-                    self.status = UpdateStatus::Downloading {
-                        version,
-                        downloaded,
-                        total,
-                    };
-                }
-                crate::updater::ManualUpdateEvent::Restarting => {
-                    self.status = UpdateStatus::Restarting;
-                    restarting = true;
-                }
-                crate::updater::ManualUpdateEvent::Error(error) => {
-                    self.status = UpdateStatus::Error(error)
-                }
+    fn watch_events(cx: &mut Context<Self>) {
+        cx.notify();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let busy = this
+                .update(cx, |state, cx| {
+                    let mut changed = false;
+                    while let Ok(event) = state.receiver.try_recv() {
+                        state.status.apply(event);
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                    state.status.is_busy()
+                })
+                .unwrap_or(false);
+            if !busy {
+                break;
             }
+        })
+        .detach();
+    }
+
+    fn start_install(&mut self, cx: &mut Context<Self>) -> bool {
+        let UpdateStatus::Ready { staged, error } = &mut self.status else {
+            return false;
+        };
+        match staged.install() {
+            Ok(()) => self.status = UpdateStatus::Restarting,
+            Err(failure) => *error = Some(failure.to_string()),
         }
-        restarting
+        cx.notify();
+        matches!(self.status, UpdateStatus::Restarting)
+    }
+
+    fn click(update: &Entity<Self>, from_dialog: bool, window: &mut Window, cx: &mut App) {
+        let state = update.read(cx);
+        if matches!(state.status, UpdateStatus::Ready { .. }) {
+            if let Some(app) = state.app.upgrade() {
+                if from_dialog {
+                    window.close_dialog(cx);
+                }
+                app.update(cx, |app, cx| app.request_update_restart(window, cx));
+            }
+        } else {
+            update.update(cx, |this, cx| {
+                if this.status.status_action().is_some() {
+                    this.download(cx);
+                } else {
+                    this.check(cx);
+                }
+            });
+        }
+    }
+
+    fn details(&self) -> String {
+        let label = |key| text(key, self.language);
+        match &self.status {
+            UpdateStatus::Idle => label(Key::UpdateIdle).into(),
+            UpdateStatus::Checking => label(Key::CheckingForUpdates).into(),
+            UpdateStatus::Available(release) => {
+                format!("{}: {}", label(Key::UpdateAvailable), release.version)
+            }
+            UpdateStatus::Downloading {
+                release,
+                downloaded,
+                total,
+            } => format!(
+                "{} {} ({:.0}%, {} / {})",
+                label(Key::DownloadingUpdate),
+                release.version,
+                self.status.progress().unwrap_or(0.),
+                format_download_size(*downloaded),
+                format_download_size(*total),
+            ),
+            UpdateStatus::Ready { error: None, .. } => label(Key::UpdateReady).into(),
+            UpdateStatus::DownloadFailed { error, .. }
+            | UpdateStatus::CheckFailed(error)
+            | UpdateStatus::Ready {
+                error: Some(error), ..
+            } => format!("{}: {error}", label(Key::UpdateFailed)),
+            UpdateStatus::UpToDate => label(Key::AlreadyUpToDate).into(),
+            UpdateStatus::Restarting => label(Key::Restarting).into(),
+        }
     }
 }
 
 impl Render for UpdateDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let language = self.language;
-        let update = cx.entity().clone();
-        let (status_text, progress, action_label, action_disabled) = match &self.status {
-            UpdateStatus::Idle => (
-                text(Key::UpdateIdle, language).to_string(),
-                None,
-                Key::CheckForUpdates,
-                false,
-            ),
-            UpdateStatus::Checking => (
-                text(Key::CheckingForUpdates, language).to_string(),
-                None,
-                Key::CheckForUpdates,
-                true,
-            ),
-            UpdateStatus::Available(release) => (
-                format!(
-                    "{}: {}",
-                    text(Key::UpdateAvailable, language),
-                    release.version
-                ),
-                None,
-                Key::InstallUpdate,
-                false,
-            ),
-            UpdateStatus::Downloading {
-                version,
-                downloaded,
-                total,
-            } => {
-                let percent = if *total == 0 {
-                    0.0
-                } else {
-                    (*downloaded as f32 / *total as f32) * 100.0
-                };
-                (
-                    format!(
-                        "{} {} ({:.0}%, {} / {})",
-                        text(Key::DownloadingUpdate, language),
-                        version,
-                        percent,
-                        format_download_size(*downloaded),
-                        format_download_size(*total),
-                    ),
-                    Some(percent),
-                    Key::InstallUpdate,
-                    true,
+        let update = cx.entity();
+        let action = self.status.status_action().unwrap_or(Key::CheckForUpdates);
+        v_flex()
+            .gap_2()
+            .child(self.details())
+            .when_some(self.status.progress(), |content, value| {
+                content.child(
+                    Progress::new("update-dialog-progress")
+                        .value(value)
+                        .w_full(),
                 )
-            }
-            UpdateStatus::UpToDate => (
-                text(Key::AlreadyUpToDate, language).to_string(),
-                None,
-                Key::CheckForUpdates,
-                false,
-            ),
-            UpdateStatus::Error(error) => (
-                format!("{}: {}", text(Key::UpdateFailed, language), error),
-                None,
-                Key::CheckForUpdates,
-                false,
-            ),
-            UpdateStatus::Restarting => (
-                text(Key::Restarting, language).to_string(),
-                None,
-                Key::InstallUpdate,
-                true,
-            ),
-        };
-        let mut content = v_flex().gap_2().child(status_text);
-        if let Some(value) = progress {
-            content = content.child(Progress::new("update-progress").value(value).w_full());
-        }
-        content.child(
-            h_flex().gap_2().child(
-                Button::new("update-action")
-                    .primary()
-                    .label(text(action_label, language))
-                    .disabled(action_disabled)
-                    .on_click(move |_, _, cx| {
-                        update.update(cx, |this, cx| {
-                            if matches!(this.status, UpdateStatus::Available(_)) {
-                                this.download();
-                            } else {
-                                this.check();
-                            }
-                            cx.notify();
-                        });
-                    }),
-            ), // .child(
-               //     Button::new("close-about")
-               //         .label(text(Key::Close, language))
-               //         .disabled(matches!(
-               //             self.status,
-               //             UpdateStatus::Downloading { .. } | UpdateStatus::Restarting
-               //         ))
-               //         .on_click(window.listener_for(
-               //             &close,
-               //             |_: &mut UpdateDialog, _, window, cx| {
-               //                 window.close_dialog(cx);
-               //             },
-               //         )),
-               // ),
-        )
+            })
+            .child(
+                h_flex().child(
+                    Button::new("update-action")
+                        .primary()
+                        .label(text(action, self.language))
+                        .disabled(
+                            self.status.is_busy()
+                                || matches!(self.status, UpdateStatus::Restarting),
+                        )
+                        .on_click(move |_, window, cx| Self::click(&update, true, window, cx)),
+                ),
+            )
     }
+}
+
+#[derive(Clone, Copy)]
+enum CloseAction {
+    Close,
+    RestartUpdate,
 }
 
 fn format_download_size(bytes: u64) -> String {
@@ -454,6 +444,7 @@ pub struct LogdApp {
     save_layout_task: Option<Task<()>>,
     language: Language,
     status: Option<String>,
+    update: Entity<UpdateDialog>,
     focus: FocusHandle,
     live_log: Option<LiveLogService>,
     live_event_sender: Sender<LiveLogEvent>,
@@ -599,6 +590,11 @@ impl LogdApp {
         .detach();
 
         let app = cx.weak_entity();
+        let update = cx.new(|_| UpdateDialog::new(app.clone(), language));
+        cx.observe(&update, |_, _, cx| cx.notify()).detach();
+        if std::env::var_os("LOGD_NO_AUTOUPDATE").is_none() {
+            update.update(cx, UpdateDialog::check);
+        }
         let log_panel = cx.new(|cx| LogPanel::new(app.clone(), cx));
         let filter_panel = cx.new(|cx| FilterPanel::new(app.clone(), cx));
         let mark_panel = cx.new(|cx| MarkPanel::new(app.clone(), cx));
@@ -744,6 +740,7 @@ impl LogdApp {
             save_layout_task: None,
             language,
             status: None,
+            update,
             focus: cx.focus_handle(),
             live_log: None,
             live_event_sender: live_sender,
@@ -2237,7 +2234,12 @@ impl LogdApp {
         }
     }
 
-    fn save_tat(&mut self, window: &mut Window, close_after_save: bool, cx: &mut Context<Self>) {
+    fn save_tat(
+        &mut self,
+        window: &mut Window,
+        after_save: Option<CloseAction>,
+        cx: &mut Context<Self>,
+    ) {
         let path = self.tat_path.clone().or_else(|| {
             self.tabs
                 .get(self.active)
@@ -2251,16 +2253,26 @@ impl LogdApp {
                     return;
                 };
                 _ = this.update_in(window, |this, window, cx| {
-                    if this.save_filters_to(path, cx) && close_after_save {
-                        window.remove_window();
-                    }
+                    this.save_filters_then(path, after_save, window, cx);
                 });
             })
             .detach();
             return;
         };
-        if self.save_filters_to(path, cx) && close_after_save {
-            window.remove_window();
+        self.save_filters_then(path, after_save, window, cx);
+    }
+
+    fn save_filters_then(
+        &mut self,
+        path: PathBuf,
+        after_save: Option<CloseAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.save_filters_to(path, cx) {
+            if let Some(action) = after_save {
+                self.finish_close(action, window, cx);
+            }
         }
     }
 
@@ -2313,13 +2325,18 @@ impl LogdApp {
         saved.is_ok()
     }
 
+    fn has_unsaved_filters(&self) -> bool {
+        self.filters != self.saved_filters
+            || self.show_only_filtered != self.saved_show_only_filtered
+    }
+
     fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.filters == self.saved_filters
-            && self.show_only_filtered == self.saved_show_only_filtered
+        if !self.has_unsaved_filters()
+            || matches!(self.update.read(cx).status, UpdateStatus::Restarting)
         {
             return true;
         }
-        self.prompt_save_filters_before_close(window, cx);
+        self.prompt_save_filters_before_close(CloseAction::Close, window, cx);
         false
     }
 
@@ -2329,7 +2346,31 @@ impl LogdApp {
         }
     }
 
-    fn prompt_save_filters_before_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn request_update_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_unsaved_filters() {
+            self.prompt_save_filters_before_close(CloseAction::RestartUpdate, window, cx);
+        } else {
+            self.finish_close(CloseAction::RestartUpdate, window, cx);
+        }
+    }
+
+    fn finish_close(&mut self, action: CloseAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            CloseAction::Close => window.remove_window(),
+            CloseAction::RestartUpdate => {
+                if self.update.update(cx, UpdateDialog::start_install) {
+                    cx.quit();
+                }
+            }
+        }
+    }
+
+    fn prompt_save_filters_before_close(
+        &mut self,
+        action: CloseAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.filter_save_prompt_open {
             return;
         }
@@ -2367,10 +2408,10 @@ impl LogdApp {
                                 .label(text(Key::DontSave, language))
                                 .on_click(window.listener_for(
                                     &discard_app,
-                                    |this: &mut LogdApp, _, window, cx| {
+                                    move |this: &mut LogdApp, _, window, cx| {
                                         this.filter_save_prompt_open = false;
                                         window.close_dialog(cx);
-                                        window.remove_window();
+                                        this.finish_close(action, window, cx);
                                     },
                                 )),
                         )
@@ -2380,10 +2421,10 @@ impl LogdApp {
                                 .label(text(Key::SaveFilter, language))
                                 .on_click(window.listener_for(
                                     &save_app,
-                                    |this: &mut LogdApp, _, window, cx| {
+                                    move |this: &mut LogdApp, _, window, cx| {
                                         this.filter_save_prompt_open = false;
                                         window.close_dialog(cx);
-                                        this.save_tat(window, true, cx);
+                                        this.save_tat(window, Some(action), cx);
                                     },
                                 )),
                         ),
@@ -2393,27 +2434,7 @@ impl LogdApp {
 
     fn show_about_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let language = self.language;
-        let update = cx.new(|_| UpdateDialog::new(language));
-        let poll_update = update.downgrade();
-        cx.spawn(async move |_app, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
-            let mut restarting = false;
-            if poll_update
-                .update(cx, |this, cx| {
-                    restarting = this.poll();
-                    cx.notify();
-                })
-                .is_err()
-            {
-                break;
-            }
-            if restarting {
-                std::process::exit(0);
-            }
-        })
-        .detach();
+        let update = self.update.clone();
         window.open_alert_dialog(cx, move |alert, _window, _| {
             alert
                 .title("logd")
@@ -3394,10 +3415,14 @@ impl LogdApp {
             MenuCommand::AddFilter => self.begin_add_filter(window, cx),
             MenuCommand::EditFilter => self.begin_edit_filter(window, cx),
             MenuCommand::DeleteFilter => self.delete_selected_filter(cx),
-            MenuCommand::SaveFilters => self.save_tat(window, false, cx),
+            MenuCommand::SaveFilters => self.save_tat(window, None, cx),
             MenuCommand::ToggleLanguage => {
                 self.language = self.language.toggle();
                 let language = self.language;
+                self.update.update(cx, |update, cx| {
+                    update.language = language;
+                    cx.notify();
+                });
                 for tab in &self.tabs {
                     tab.view
                         .update(cx, |view, cx| view.set_language(language, cx));
@@ -5354,13 +5379,11 @@ impl LogdApp {
         let regex_pattern = self.regex_table_pattern.read(cx).value();
         let regex_progress = self.regex_table_panel.read(cx).progress(&regex_pattern);
         let mut bar = h_flex()
-            .h(px(22.))
-            .w_full()
-            .px_2()
-            .gap_4()
-            .bg(palette.status)
-            .text_color(palette.foreground)
-            .text_size(px(11.));
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_4();
         if let Some(view) = self.active_view() {
             let view = view.read(cx);
             let doc = view.doc();
@@ -5443,7 +5466,64 @@ impl LogdApp {
                 ),
             );
         }
-        bar.into_any_element()
+        let update = self.update.read(cx);
+        h_flex()
+            .h(px(22.))
+            .w_full()
+            .px_2()
+            .gap_2()
+            .bg(palette.status)
+            .text_color(palette.foreground)
+            .text_size(px(11.))
+            .child(bar)
+            .when_some(update.status.status_action(), |bar, action| {
+                let details = update.details();
+                let update_entity = self.update.clone();
+                let colors = if action == Key::RestartUpdate {
+                    palette.status_restart_update
+                } else {
+                    palette.status_update
+                };
+                bar.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .when_some(update.status.progress(), |actions, value| {
+                            actions.child(
+                                Progress::new("status-update-progress")
+                                    .value(value)
+                                    .accessibility_label(details.clone())
+                                    .xsmall()
+                                    .w(px(64.)),
+                            )
+                        })
+                        .child(
+                            Button::new("status-update-action")
+                                .xsmall()
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .foreground(colors.foreground)
+                                        .hover(colors.hover)
+                                        .active(colors.hover),
+                                )
+                                .rounded(px(6.))
+                                .h(px(20.))
+                                .px_2()
+                                .bg(colors.background)
+                                .text_color(colors.foreground)
+                                .label(text(action, self.language))
+                                .tooltip(details)
+                                .disabled(
+                                    update.status.is_busy()
+                                        || matches!(update.status, UpdateStatus::Restarting),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    UpdateDialog::click(&update_entity, false, window, cx)
+                                }),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 }
 

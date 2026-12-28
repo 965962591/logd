@@ -1,17 +1,16 @@
-//! Background self-update through GitHub Releases.
+//! Check and stage updates from GitHub Releases. Installation is a separate user action.
 
-use kaishin::{detect_install_method, Checker, InstallMethod, KaishinOptions};
+use kaishin::{detect_install_method, InstallMethod};
 use serde::Deserialize;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GITHUB_OWNER: &str = "965962591";
 const GITHUB_REPOSITORY: &str = "logd";
-const BINARY_NAME: &str = "logd";
-const GITHUB_DOWNLOAD_PROXY: &str = "https://gh-proxy.com/";
+const USER_AGENT: &str = concat!("logd/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Debug)]
 pub struct ManualRelease {
@@ -21,12 +20,115 @@ pub struct ManualRelease {
 }
 
 #[derive(Debug)]
-pub enum ManualUpdateEvent {
+pub enum UpdateEvent {
     Available(ManualRelease),
     UpToDate,
     Progress { downloaded: u64, total: u64 },
-    Restarting,
+    Ready(StagedUpdate),
     Error(String),
+}
+
+#[derive(Debug)]
+pub(crate) enum UpdateStatus {
+    Idle,
+    Checking,
+    Available(ManualRelease),
+    Downloading {
+        release: ManualRelease,
+        downloaded: u64,
+        total: u64,
+    },
+    DownloadFailed {
+        release: ManualRelease,
+        error: String,
+    },
+    Ready {
+        staged: StagedUpdate,
+        error: Option<String>,
+    },
+    UpToDate,
+    CheckFailed(String),
+    Restarting,
+}
+
+impl UpdateStatus {
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Downloading { .. })
+    }
+
+    pub(crate) fn apply(&mut self, event: UpdateEvent) {
+        match (event, &mut *self) {
+            (UpdateEvent::Available(release), Self::Checking) => *self = Self::Available(release),
+            (UpdateEvent::UpToDate, Self::Checking) => *self = Self::UpToDate,
+            (UpdateEvent::Error(error), Self::Checking) => *self = Self::CheckFailed(error),
+            (
+                UpdateEvent::Progress { downloaded, total },
+                Self::Downloading {
+                    downloaded: bytes,
+                    total: size,
+                    ..
+                },
+            ) => {
+                *bytes = downloaded;
+                *size = total;
+            }
+            (UpdateEvent::Ready(staged), Self::Downloading { .. }) => {
+                *self = Self::Ready {
+                    staged,
+                    error: None,
+                }
+            }
+            (UpdateEvent::Error(error), Self::Downloading { release, .. }) => {
+                *self = Self::DownloadFailed {
+                    release: release.clone(),
+                    error,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn progress(&self) -> Option<f32> {
+        let Self::Downloading {
+            downloaded, total, ..
+        } = self
+        else {
+            return None;
+        };
+        Some(if *total == 0 {
+            0.
+        } else {
+            (*downloaded as f32 / *total as f32 * 100.).min(100.)
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct StagedUpdate {
+    executable: PathBuf,
+    staged: Option<PathBuf>,
+}
+
+impl StagedUpdate {
+    /// On success the replacement helper owns the staged file. On error it
+    /// remains available so the user can retry without downloading again.
+    pub fn install(&mut self) -> anyhow::Result<()> {
+        let staged = self
+            .staged
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("update already started"))?;
+        launch_replacement_helper(staged, &self.executable)?;
+        self.staged = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedUpdate {
+    fn drop(&mut self) {
+        if let Some(staged) = self.staged.take() {
+            let _ = std::fs::remove_file(staged);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -44,48 +146,71 @@ struct GithubAsset {
 
 /// Checks GitHub Releases without invoking `gh.exe`. Results are delivered to
 /// the UI through the supplied channel.
-pub fn check_manual_update(events: Sender<ManualUpdateEvent>) {
-    let _ = std::thread::Builder::new()
-        .name("logd-update-check".into())
-        .spawn(move || {
-            let event = match fetch_manual_release() {
-                Ok(Some(release)) => ManualUpdateEvent::Available(release),
-                Ok(None) => ManualUpdateEvent::UpToDate,
-                Err(error) => ManualUpdateEvent::Error(error.to_string()),
-            };
-            let _ = events.send(event);
-        });
+pub fn check_for_update(events: Sender<UpdateEvent>) {
+    spawn_worker("logd-update-check", events, |_| {
+        Ok(match fetch_manual_release()? {
+            Some(release) => UpdateEvent::Available(release),
+            None => UpdateEvent::UpToDate,
+        })
+    });
 }
 
-/// Downloads an update beside the running executable. Once complete, a
-/// detached helper waits for this process to exit, replaces the locked binary,
-/// and launches the new version.
-pub fn download_and_restart(release: ManualRelease, events: Sender<ManualUpdateEvent>) {
-    let _ = std::thread::Builder::new()
-        .name("logd-update-download".into())
+/// Downloads beside the running executable without replacing it or exiting.
+pub fn download_update(release: ManualRelease, events: Sender<UpdateEvent>) {
+    spawn_worker("logd-update-download", events, move |events| {
+        download_and_stage(&release, events).map(UpdateEvent::Ready)
+    });
+}
+
+fn spawn_worker(
+    name: &str,
+    events: Sender<UpdateEvent>,
+    work: impl FnOnce(&Sender<UpdateEvent>) -> anyhow::Result<UpdateEvent> + Send + 'static,
+) {
+    let on_error = events.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name(name.into())
         .spawn(move || {
-            if let Err(error) = download_and_stage(&release, &events) {
-                let _ = events.send(ManualUpdateEvent::Error(error.to_string()));
-            }
-        });
+            let event = work(&events).unwrap_or_else(|error| UpdateEvent::Error(error.to_string()));
+            let _ = events.send(event);
+        })
+    {
+        let _ = on_error.send(UpdateEvent::Error(error.to_string()));
+    }
 }
 
 fn fetch_manual_release() -> anyhow::Result<Option<ManualRelease>> {
     let url =
         format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/releases/latest");
-    let mut response = ureq::get(&url)
-        .header("User-Agent", concat!("logd/", env!("CARGO_PKG_VERSION")))
+    let mut response = github_agent(Duration::from_secs(12))
+        .get(&url)
+        .header("User-Agent", USER_AGENT)
         .call()?;
     let body = response.body_mut().read_to_string()?;
     let release: GithubRelease = serde_json::from_str(&body)?;
-    let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    select_release(release, env!("CARGO_PKG_VERSION"), platform_asset_name())
+}
+
+fn github_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
+
+fn select_release(
+    release: GithubRelease,
+    current: &str,
+    asset_name: &str,
+) -> anyhow::Result<Option<ManualRelease>> {
+    let current = semver::Version::parse(current)?;
     let latest_text = release.tag_name.trim_start_matches(['v', 'V']);
     let latest = semver::Version::parse(latest_text)?;
     if latest <= current {
         return Ok(None);
     }
 
-    let asset_name = platform_asset_name();
     let asset = release
         .assets
         .into_iter()
@@ -97,9 +222,17 @@ fn fetch_manual_release() -> anyhow::Result<Option<ManualRelease>> {
                 asset_name
             )
         })?;
+    let expected_url = format!(
+        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/releases/download/{}/{asset_name}",
+        release.tag_name
+    );
+    anyhow::ensure!(
+        asset.browser_download_url == expected_url && asset.size > 0,
+        "发布资源的下载地址或大小无效"
+    );
     Ok(Some(ManualRelease {
         version: release.tag_name,
-        download_url: format!("{GITHUB_DOWNLOAD_PROXY}{}", asset.browser_download_url),
+        download_url: asset.browser_download_url,
         size: asset.size,
     }))
 }
@@ -109,7 +242,15 @@ fn platform_asset_name() -> &'static str {
     {
         "logd.exe"
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "logd-aarch64-apple-darwin.zip"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "logd-x86_64-apple-darwin.zip"
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         "logd"
     }
@@ -117,70 +258,117 @@ fn platform_asset_name() -> &'static str {
 
 fn download_and_stage(
     release: &ManualRelease,
-    events: &Sender<ManualUpdateEvent>,
-) -> anyhow::Result<()> {
+    events: &Sender<UpdateEvent>,
+) -> anyhow::Result<StagedUpdate> {
     let executable = std::env::current_exe()?;
     if detect_install_method(&executable) == InstallMethod::DevBuild {
         anyhow::bail!("开发版本不能覆盖自身，请使用发布版测试更新");
     }
     let staged = staged_update_path(&executable);
-    let result = download_file(release, &staged, events);
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&staged);
-        return Err(error);
-    }
-    launch_replacement_helper(&staged, &executable)?;
-    let _ = events.send(ManualUpdateEvent::Restarting);
-    // The helper now owns the replacement/relaunch sequence. Exit immediately
-    // so the current executable is no longer locked on Windows.
-    std::process::exit(0);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)?;
+    let update = StagedUpdate {
+        executable,
+        staged: Some(staged),
+    };
+    download_file(release, file, events)?;
+    #[cfg(target_os = "macos")]
+    let update = stage_macos_binary(update)?;
+    Ok(update)
 }
 
-fn staged_update_path(executable: &std::path::Path) -> PathBuf {
+// The macOS release publishes a ZIP containing the standalone binary. Extract
+// only that one entry to a new file; no archive paths are written to disk.
+#[cfg(target_os = "macos")]
+fn stage_macos_binary(archive: StagedUpdate) -> anyhow::Result<StagedUpdate> {
+    let zip = archive
+        .staged
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing staged update archive"))?;
+    let staged = zip.with_extension("bin");
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)?;
+    let update = StagedUpdate {
+        executable: archive.executable.clone(),
+        staged: Some(staged),
+    };
+    let status = std::process::Command::new("/usr/bin/unzip")
+        .arg("-p")
+        .arg(zip)
+        .arg("logd")
+        .stdout(file.try_clone()?)
+        .status()?;
+    anyhow::ensure!(
+        status.success() && file.metadata()?.len() > 0,
+        "无法解压 macOS 更新包中的 logd"
+    );
+    file.sync_all()?;
+    Ok(update)
+}
+
+fn staged_update_path(executable: &Path) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let extension = executable.extension().and_then(|value| value.to_str());
+    let stem = format!(".logd-update-{}-{nonce}", std::process::id());
     let name = match extension {
-        Some(extension) => format!(".logd-update-{}.{}", std::process::id(), extension),
-        None => format!(".logd-update-{}", std::process::id()),
+        Some(extension) => format!("{stem}.{extension}"),
+        None => stem,
     };
     executable.with_file_name(name)
 }
 
 fn download_file(
     release: &ManualRelease,
-    destination: &std::path::Path,
-    events: &Sender<ManualUpdateEvent>,
+    mut file: File,
+    events: &Sender<UpdateEvent>,
 ) -> anyhow::Result<()> {
-    let mut response = ureq::get(&release.download_url)
-        .header("User-Agent", concat!("logd/", env!("CARGO_PKG_VERSION")))
+    let mut response = github_agent(Duration::from_secs(600))
+        .get(&release.download_url)
+        .header("User-Agent", USER_AGENT)
         .call()?;
-    let header_total = response
-        .headers()
-        .get("content-length")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    let total = release.size.max(header_total);
-    let mut reader = response.body_mut().as_reader();
-    let mut file = File::create(destination)?;
+    write_payload(
+        response.body_mut().as_reader(),
+        &mut file,
+        release.size,
+        events,
+    )?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn write_payload(
+    mut reader: impl Read,
+    mut target: impl Write,
+    total: u64,
+    events: &Sender<UpdateEvent>,
+) -> anyhow::Result<()> {
     let mut buffer = [0_u8; 64 * 1024];
     let mut downloaded = 0_u64;
+    let mut last_report = Instant::now();
     loop {
         let count = reader.read(&mut buffer)?;
         if count == 0 {
             break;
         }
-        file.write_all(&buffer[..count])?;
         downloaded += count as u64;
-        let _ = events.send(ManualUpdateEvent::Progress { downloaded, total });
+        anyhow::ensure!(downloaded <= total, "下载大小超过预期的 {total} 字节");
+        target.write_all(&buffer[..count])?;
+        if downloaded == total || last_report.elapsed() >= Duration::from_millis(50) {
+            events.send(UpdateEvent::Progress { downloaded, total })?;
+            last_report = Instant::now();
+        }
     }
-    file.sync_all()?;
-    if release.size > 0 && downloaded != release.size {
-        anyhow::bail!(
-            "下载大小不匹配：预期 {} 字节，实际 {} 字节",
-            release.size,
-            downloaded
-        );
-    }
+    anyhow::ensure!(
+        downloaded == total,
+        "下载大小不匹配：预期 {total} 字节，实际 {downloaded} 字节"
+    );
     Ok(())
 }
 
@@ -192,10 +380,10 @@ fn launch_replacement_helper(
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = concat!(
-        "& { param($processId, $source, $target) ",
-        "Wait-Process -Id $processId -ErrorAction SilentlyContinue; ",
-        "Move-Item -LiteralPath $source -Destination $target -Force; ",
-        "Start-Process -FilePath $target }"
+        "$ErrorActionPreference = 'Stop'; ",
+        "Wait-Process -Id ([int]$env:LOGD_UPDATE_PID) -ErrorAction SilentlyContinue; ",
+        "Move-Item -LiteralPath $env:LOGD_UPDATE_SOURCE -Destination $env:LOGD_UPDATE_TARGET -Force; ",
+        "Start-Process -FilePath $env:LOGD_UPDATE_TARGET"
     );
     std::process::Command::new("powershell.exe")
         .args([
@@ -206,12 +394,120 @@ fn launch_replacement_helper(
             "-Command",
             script,
         ])
-        .arg(std::process::id().to_string())
-        .arg(staged)
-        .arg(executable)
+        .env("LOGD_UPDATE_PID", std::process::id().to_string())
+        .env("LOGD_UPDATE_SOURCE", staged)
+        .env("LOGD_UPDATE_TARGET", executable)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate() -> GithubRelease {
+        let name = platform_asset_name();
+        GithubRelease {
+            tag_name: "v1.2.3".into(),
+            assets: vec![GithubAsset {
+                name: name.into(),
+                browser_download_url: format!("https://github.com/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/releases/download/v1.2.3/{name}"),
+                size: 3,
+            }],
+        }
+    }
+
+    #[test]
+    fn only_newer_official_platform_assets_are_offered() {
+        let name = platform_asset_name();
+        assert!(select_release(candidate(), "1.2.3", name)
+            .unwrap()
+            .is_none());
+        assert!(select_release(candidate(), "1.3.0", name)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            select_release(candidate(), "1.0.0", name)
+                .unwrap()
+                .unwrap()
+                .version,
+            "v1.2.3"
+        );
+        assert!(select_release(candidate(), "1.0.0", "other-asset").is_err());
+        let mut invalid = candidate();
+        invalid.assets[0].browser_download_url = "https://example.invalid/logd".into();
+        assert!(select_release(invalid, "1.0.0", name).is_err());
+    }
+
+    #[test]
+    fn partial_or_overlong_download_is_rejected() {
+        let (events, received) = std::sync::mpsc::channel();
+        for bytes in [b"ab".as_slice(), b"abcd".as_slice()] {
+            assert!(write_payload(bytes, Vec::new(), 3, &events).is_err());
+        }
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn ready_state_keeps_verified_bytes_separate_until_install_is_requested() {
+        let release = select_release(candidate(), "1.0.0", platform_asset_name())
+            .unwrap()
+            .unwrap();
+        let mut state = UpdateStatus::Checking;
+        state.apply(UpdateEvent::Available(release.clone()));
+        assert!(matches!(state, UpdateStatus::Available(_)));
+        state = UpdateStatus::Downloading {
+            release,
+            downloaded: 0,
+            total: 3,
+        };
+        state.apply(UpdateEvent::Progress {
+            downloaded: 1,
+            total: 3,
+        });
+        assert!((state.progress().unwrap() - 33.33333).abs() < 0.001);
+
+        let executable = staged_update_path(&std::env::temp_dir().join("logd-test.exe"));
+        let staged = staged_update_path(&executable);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .unwrap();
+        let payload = StagedUpdate {
+            executable: executable.clone(),
+            staged: Some(staged.clone()),
+        };
+        let (events, received) = std::sync::mpsc::channel();
+        write_payload(b"abc".as_slice(), file, 3, &events).unwrap();
+        state.apply(received.try_recv().unwrap());
+        assert_eq!(state.progress(), Some(100.));
+        state.apply(UpdateEvent::Ready(payload));
+        assert!(matches!(state, UpdateStatus::Ready { error: None, .. }));
+        assert!(!state.is_busy());
+        assert_eq!(std::fs::read(&staged).unwrap(), b"abc");
+        assert!(!executable.exists());
+        drop(state);
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn download_failure_keeps_the_same_release_for_retry() {
+        let release = select_release(candidate(), "1.0.0", platform_asset_name())
+            .unwrap()
+            .unwrap();
+        let mut state = UpdateStatus::Downloading {
+            release,
+            downloaded: 1,
+            total: 3,
+        };
+        state.apply(UpdateEvent::Error("offline".into()));
+        assert!(
+            matches!(&state, UpdateStatus::DownloadFailed { release, error } if release.version == "v1.2.3" && error == "offline")
+        );
+        assert!(!state.is_busy());
+    }
 }
 
 #[cfg(unix)]
@@ -228,64 +524,4 @@ fn launch_replacement_helper(
         .arg(executable)
         .spawn()?;
     Ok(())
-}
-
-/// Checks once on every launch and installs a newer release silently.
-/// The running process keeps its loaded image; the update is used next launch.
-pub fn start_auto_update() {
-    if std::env::var_os("LOGD_NO_AUTOUPDATE").is_some() {
-        return;
-    }
-
-    // kaishin falls back to `gh auth token` when no GitHub token is supplied.
-    // `gh.exe` is a console application and Windows briefly creates a console
-    // for it when launched from a GUI process. Avoid that fallback when the
-    // CLI is installed; authenticated environments can still auto-update.
-    #[cfg(windows)]
-    if !has_github_token() && gh_cli_is_available() {
-        return;
-    }
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    if detect_install_method(&executable) == InstallMethod::DevBuild {
-        return;
-    }
-
-    let options = KaishinOptions::new(
-        GITHUB_OWNER,
-        GITHUB_REPOSITORY,
-        BINARY_NAME,
-        env!("CARGO_PKG_VERSION"),
-    );
-    let checker = Checker::new(BINARY_NAME, options).interval(Duration::ZERO);
-
-    let _ = std::thread::Builder::new()
-        .name("logd-auto-update".into())
-        .spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            let _ = runtime.block_on(checker.auto_update());
-        });
-}
-
-#[cfg(windows)]
-fn has_github_token() -> bool {
-    ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|name| {
-        std::env::var(name)
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty())
-    })
-}
-
-#[cfg(windows)]
-fn gh_cli_is_available() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|directory| directory.join("gh.exe").is_file())
 }

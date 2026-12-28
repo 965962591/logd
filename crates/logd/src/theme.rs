@@ -48,6 +48,8 @@ pub struct Palette {
     pub gutter: Hsla,
     pub border: Hsla,
     pub status: Hsla,
+    pub status_update: UpdateButtonColors,
+    pub status_restart_update: UpdateButtonColors,
     pub scroll_track: Hsla,
     pub tab_bar: Hsla,
     pub tab: Hsla,
@@ -58,6 +60,23 @@ pub struct Palette {
     pub search_foreground: Hsla,
     pub context_boundary: Hsla,
     pub fold_indicator: Hsla,
+}
+
+#[derive(Clone, Copy)]
+pub struct UpdateButtonColors {
+    pub background: Hsla,
+    pub foreground: Hsla,
+    pub hover: Hsla,
+}
+
+impl UpdateButtonColors {
+    fn new(background: u32, foreground: u32, hover: u32) -> Self {
+        Self {
+            background: rgb(background).into(),
+            foreground: rgb(foreground).into(),
+            hover: rgb(hover).into(),
+        }
+    }
 }
 
 pub fn register_builtin_themes(cx: &mut App) {
@@ -125,6 +144,17 @@ pub fn palette(cx: &App) -> Palette {
         },
         border: active.border,
         status: active.status_bar,
+        // The update action stays blue even in themes with a non-blue primary.
+        status_update: if active.mode.is_dark() {
+            UpdateButtonColors::new(0x1E3A8A, 0xBFDBFE, 0x1E40AF)
+        } else {
+            UpdateButtonColors::new(0xDBEAFE, 0x1E40AF, 0xBFDBFE)
+        },
+        status_restart_update: if active.mode.is_dark() {
+            UpdateButtonColors::new(0x2563EB, 0xFFFFFF, 0x1D4ED8)
+        } else {
+            UpdateButtonColors::new(0x1D4ED8, 0xFFFFFF, 0x1E40AF)
+        },
         scroll_track: active.scrollbar,
         tab_bar: active.tab_bar,
         tab: active.tab,
