@@ -1937,11 +1937,6 @@ impl LogView {
             .and_then(|file_line| self.line_inputs.get(&file_line))
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(_window));
         if input_focused {
-            if primary && ks.modifiers.shift && ks.key == "f" {
-                // Let the app-level "selection to filter" shortcut inspect
-                // the selection before ordinary input handling clears it.
-                return;
-            }
             if primary
                 && ks.key == "c"
                 && self

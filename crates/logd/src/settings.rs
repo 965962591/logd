@@ -5,6 +5,7 @@ use gpui_kit::component::dock::{DockAreaState, DockPlacement};
 use gpui_kit::component::ThemeMode;
 
 use crate::i18n::LanguagePreference;
+use crate::shortcuts::Shortcuts;
 use crate::theme::{self, ThemePreference, ThemePreferenceMode};
 
 const FILTER_PLACEMENT_KEY: &str = "filter_placement";
@@ -16,8 +17,36 @@ const RECENT_FILES_FILE: &str = "recent-files.json";
 const SEARCH_HISTORY_FILE: &str = "search-history.json";
 const FILTER_GROUP_ORDER_FILE: &str = "filter-group-order.json";
 const THEME_FILE: &str = "theme.conf";
+const SHORTCUTS_FILE: &str = "shortcuts.json";
 const MAX_RECENT_FILES: usize = 10;
 pub const MAX_SEARCH_HISTORY: usize = 20;
+
+pub(crate) fn load_shortcuts() -> Shortcuts {
+    cache_file_path(SHORTCUTS_FILE)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|contents| Shortcuts::from_json(&contents))
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_shortcuts(shortcuts: &Shortcuts) -> io::Result<()> {
+    let path = cache_file_path(SHORTCUTS_FILE).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "executable cache directory not found",
+        )
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let contents = shortcuts.to_json().map_err(io::Error::other)?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let result =
+        std::fs::write(&temporary, contents).and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
 
 pub fn load_filter_placement() -> DockPlacement {
     read_cache_file(SETTINGS_FILE)

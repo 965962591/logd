@@ -500,7 +500,7 @@ impl Render for LogPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.app
             .upgrade()
-            .map(|app| app.read(cx).render_workspace(cx))
+            .map(|app| app.read(cx).render_workspace(&app, cx))
             .unwrap_or_else(|| div().into_any_element())
     }
 }

@@ -6,7 +6,7 @@
 //! and scan every tab.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use gpui_kit::component::dock::{
     PanelId,
 };
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
@@ -42,6 +43,7 @@ use logd_core::{
 use crate::i18n::{text, Key, Language, LanguagePreference};
 use crate::live_log::{LiveLogEvent, LiveLogService};
 use crate::log_view::{filter_keyword, AddFilterFromSelection, Loaded, LogView, MarkAdded};
+use crate::shortcuts::{Binding, Command, Shortcuts};
 use crate::theme::{self, ThemePreference};
 use crate::ui::dock::{
     logd_dock_area, register_logd_panels, FilterDragPreview, FilterPanel, LogPanel,
@@ -370,24 +372,19 @@ impl Render for TabDrag {
 
 #[derive(Clone)]
 enum MenuCommand {
-    Open,
+    Shortcut(Command),
     OpenRecent(PathBuf),
     ClearRecentFiles,
     ClearLiveLogHistory,
-    Refresh,
-    Export,
-    SaveEditedCopy,
-    ImportFilters,
     SetEncoding(Encoding),
     CopySelection,
     ToggleFuzzySearch,
-    ToggleFilters,
-    ToggleSearchResults,
-    ToggleLogTemplates,
-    AddFilter,
-    EditFilter,
     DeleteFilter,
-    SaveFilters,
+}
+
+pub(crate) enum ShortcutEditError {
+    Conflict(Command),
+    SaveFailed,
 }
 
 pub struct LogdApp {
@@ -438,6 +435,7 @@ pub struct LogdApp {
     filter_group_order: Vec<String>,
     dock_area: Entity<DockArea>,
     tab_scroll: ScrollHandle,
+    log_panel: Entity<LogPanel>,
     filter_panel: Entity<FilterPanel>,
     mark_panel: Entity<MarkPanel>,
     search_results_panel: Entity<SearchResultsPanel>,
@@ -452,6 +450,7 @@ pub struct LogdApp {
     language: Language,
     language_preference: LanguagePreference,
     theme_preference: ThemePreference,
+    shortcuts: Shortcuts,
     settings_opening: bool,
     settings_window: Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>,
     status: Option<String>,
@@ -749,6 +748,7 @@ impl LogdApp {
             filter_group_order: crate::settings::load_filter_group_order(),
             dock_area,
             tab_scroll: ScrollHandle::new(),
+            log_panel,
             filter_panel,
             mark_panel,
             search_results_panel,
@@ -763,6 +763,7 @@ impl LogdApp {
             language,
             language_preference,
             theme_preference,
+            shortcuts: crate::settings::load_shortcuts(),
             settings_opening: false,
             settings_window: None,
             status: None,
@@ -772,11 +773,28 @@ impl LogdApp {
             live_event_sender: live_sender,
             live_events,
         };
+        // Give window-local shortcuts a dispatch path even before a log or
+        // input has been focused, and restore it when that leaf disappears.
+        window.focus(&this.focus, cx);
+        cx.on_focus_lost(window, Self::restore_shortcut_focus)
+            .detach();
+        cx.observe_window_activation(window, Self::restore_shortcut_focus)
+            .detach();
         this.start_live_event_poll(window, cx);
         for path in initial {
             this.open_path(&path, window, cx);
         }
         this
+    }
+
+    fn restore_shortcut_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active()
+            && window
+                .focused(cx)
+                .is_none_or(|focus| !focus.is_rendered(window))
+        {
+            window.focus(&self.focus, cx);
+        }
     }
 
     fn start_live_event_poll(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2560,8 +2578,8 @@ impl LogdApp {
             window,
             cx,
         );
-        let opening = gpui_kit::open_window(options, cx, move |_, cx| {
-            cx.new(|_| SettingsWindow::new(app, main_window))
+        let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| SettingsWindow::new(app, main_window, window, cx))
         });
         cx.spawn(async move |this, cx| match opening.await {
             Ok((handle, view)) => {
@@ -2590,6 +2608,36 @@ impl LogdApp {
         if let Some((_, view)) = &self.settings_window {
             let _ = view.update(cx, |_, cx| cx.notify());
         }
+    }
+
+    pub(crate) fn shortcut(&self, command: Command) -> Option<&Binding> {
+        self.shortcuts.binding(command)
+    }
+
+    pub(crate) fn edit_shortcut(
+        &mut self,
+        command: Command,
+        binding: Option<Binding>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ShortcutEditError> {
+        if self.shortcut(command) == binding.as_ref() {
+            return Ok(());
+        }
+        let mut shortcuts = self.shortcuts.clone();
+        shortcuts
+            .set(command, binding)
+            .map_err(ShortcutEditError::Conflict)?;
+        crate::settings::save_shortcuts(&shortcuts).map_err(|error| {
+            eprintln!("Could not save shortcuts: {error}");
+            ShortcutEditError::SaveFailed
+        })?;
+        self.shortcuts = shortcuts;
+        self.title_menu_open = None;
+        if self.tabs.is_empty() {
+            self.log_panel.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+        Ok(())
     }
 
     fn close_settings_window(&mut self, cx: &mut App) {
@@ -3480,24 +3528,14 @@ impl LogdApp {
     }
 
     fn dispatch(&mut self, command: MenuCommand, window: &mut Window, cx: &mut Context<Self>) {
-        self.title_menu_open = None;
+        if self.title_menu_open.take().is_some() {
+            cx.notify();
+        }
         match command {
-            MenuCommand::Open => self.prompt_open(window, cx),
+            MenuCommand::Shortcut(command) => self.dispatch_shortcut(command, window, cx),
             MenuCommand::OpenRecent(path) => self.open_path(&path, window, cx),
             MenuCommand::ClearRecentFiles => self.clear_recent_files(cx),
             MenuCommand::ClearLiveLogHistory => self.clear_live_log_history(window, cx),
-            MenuCommand::Refresh => self.refresh_active(window, cx),
-            MenuCommand::Export => {
-                if let Some(view) = self.active_view().cloned() {
-                    view.update(cx, |view, cx| view.export_filtered(window, cx));
-                }
-            }
-            MenuCommand::SaveEditedCopy => {
-                if let Some(view) = self.active_view().cloned() {
-                    view.update(cx, |view, cx| view.save_edited_copy(window, cx));
-                }
-            }
-            MenuCommand::ImportFilters => self.prompt_import_filters(window, cx),
             MenuCommand::SetEncoding(encoding) => self.set_encoding(encoding, window, cx),
             MenuCommand::CopySelection => {
                 if let Some(view) = self.active_view().cloned() {
@@ -3507,53 +3545,114 @@ impl LogdApp {
             MenuCommand::ToggleFuzzySearch => {
                 self.set_fuzzy_search_enabled(!self.fuzzy_search_enabled, cx)
             }
-            MenuCommand::ToggleFilters => {
+            MenuCommand::DeleteFilter => self.delete_selected_filter(cx),
+        }
+    }
+
+    fn shortcut_enabled(&self, command: Command, cx: &App) -> bool {
+        match command {
+            Command::Refresh
+            | Command::SaveEditedCopy
+            | Command::AddSelectionToFilters
+            | Command::CloseTab => self.active_view().is_some(),
+            Command::NextTab | Command::PreviousTab => self.tabs.len() > 1,
+            Command::EditFilter => self.selected_filter.is_some(),
+            Command::Export => self
+                .active_view()
+                .is_some_and(|view| view.read(cx).can_export()),
+            _ => true,
+        }
+    }
+
+    fn dispatch_shortcut(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shortcut_enabled(command, cx) {
+            return;
+        }
+        match command {
+            Command::Open => self.prompt_open(window, cx),
+            Command::ImportFilters => self.prompt_import_filters(window, cx),
+            Command::Search => self.focus_search(window, cx),
+            Command::Refresh => self.refresh_active(window, cx),
+            Command::Export => {
+                if let Some(view) = self.active_view().cloned() {
+                    view.update(cx, |view, cx| view.export_filtered(window, cx));
+                }
+            }
+            Command::SaveEditedCopy => {
+                if let Some(view) = self.active_view().cloned() {
+                    view.update(cx, |view, cx| view.save_edited_copy(window, cx));
+                }
+            }
+            Command::NextTab => self.set_active((self.active + 1) % self.tabs.len(), cx),
+            Command::PreviousTab => {
+                self.set_active((self.active + self.tabs.len() - 1) % self.tabs.len(), cx)
+            }
+            Command::CloseTab => self.close_tab(self.active, cx),
+            Command::AddFilter => self.begin_add_filter(window, cx),
+            Command::AddSelectionToFilters => self.begin_add_filter_from_selection(window, cx),
+            Command::EditFilter => self.begin_edit_filter(window, cx),
+            Command::SaveFilters => self.save_tat(window, None, cx),
+            Command::ToggleFilters => {
                 let visible = self.filter_panel.read(cx).visible();
-                self.show_filter_panel(!visible, window, cx)
+                self.show_filter_panel(!visible, window, cx);
             }
-            MenuCommand::ToggleSearchResults => {
+            Command::ToggleSearchResults => {
                 let visible = self.search_results_panel.read(cx).visible();
-                self.show_search_results(!visible, window, cx)
+                self.show_search_results(!visible, window, cx);
             }
-            MenuCommand::ToggleLogTemplates => {
+            Command::ToggleLogTemplates => {
                 let visible = self.log_templates_panel.read(cx).visible();
                 self.show_log_templates(!visible, window, cx);
             }
-            MenuCommand::AddFilter => self.begin_add_filter(window, cx),
-            MenuCommand::EditFilter => self.begin_edit_filter(window, cx),
-            MenuCommand::DeleteFilter => self.delete_selected_filter(cx),
-            MenuCommand::SaveFilters => self.save_tat(window, None, cx),
+            Command::ToggleFilteredOnly => self.set_show_only(!self.show_only_filtered, window, cx),
+            Command::Settings => self.open_settings_window(window, cx),
         }
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let modifiers = &event.keystroke.modifiers;
-        if !crate::platform::primary_modifier(modifiers) || modifiers.alt || modifiers.function {
+        if !window.is_window_active() {
             return;
         }
-        let shift = modifiers.shift;
-        match (event.keystroke.key.as_str(), shift) {
-            ("o", false) => self.dispatch(MenuCommand::Open, window, cx),
-            ("r", false) => self.dispatch(MenuCommand::Refresh, window, cx),
-            ("s", false) => self.dispatch(MenuCommand::SaveFilters, window, cx),
-            ("s", true) => self.dispatch(MenuCommand::SaveEditedCopy, window, cx),
-            ("f", false) => self.focus_search(window, cx),
-            ("f", true) => self.begin_add_filter_from_selection(window, cx),
-            ("n", false) => self.begin_add_filter(window, cx),
-            ("e", false) => self.begin_edit_filter(window, cx),
-            ("b", false) => self.dispatch(MenuCommand::ToggleFilters, window, cx),
-            ("b", true) => self.dispatch(MenuCommand::ToggleSearchResults, window, cx),
-            ("l", true) => self.set_show_only(!self.show_only_filtered, window, cx),
-            ("tab", false) if !self.tabs.is_empty() => {
-                self.set_active((self.active + 1) % self.tabs.len(), cx);
+        let Some(command) =
+            Binding::from_event(event).and_then(|binding| self.shortcuts.command_for(&binding))
+        else {
+            return;
+        };
+        if self.shortcut_enabled(command, cx) {
+            cx.stop_propagation();
+            if !event.is_held {
+                self.dispatch(MenuCommand::Shortcut(command), window, cx);
             }
-            ("tab", true) if !self.tabs.is_empty() => {
-                self.set_active((self.active + self.tabs.len() - 1) % self.tabs.len(), cx);
-            }
-            ("w", false) => self.close_tab(self.active, cx),
-            _ => return,
         }
-        cx.stop_propagation();
+    }
+
+    fn shortcut_menu_item(
+        app: &Entity<Self>,
+        command: Command,
+        label: &'static str,
+        binding: Option<Keystroke>,
+        enabled: bool,
+        checked: bool,
+        window: &mut Window,
+    ) -> PopupMenuItem {
+        let item = match binding {
+            Some(stroke) => PopupMenuItem::element(move |_, _| {
+                h_flex()
+                    .flex_1()
+                    .justify_between()
+                    .items_center()
+                    .gap_6()
+                    .child(label)
+                    .child(Kbd::new(stroke.clone()).appearance(false))
+            })
+            .accessibility_label(label),
+            None => PopupMenuItem::new(label),
+        };
+        item.checked(checked)
+            .disabled(!enabled)
+            .on_click(window.listener_for(app, move |this, _, window, cx| {
+                this.dispatch(MenuCommand::Shortcut(command), window, cx);
+            }))
     }
 
     fn title_menu(
@@ -3605,10 +3704,41 @@ impl LogdApp {
         let recent = self.recent_files.clone();
         let selected = self.selected_filter.is_some();
         let has_view = self.active_view().is_some();
+        let filters_visible = self.filter_panel.read(cx).visible();
+        let search_results_visible = self.search_results_panel.read(cx).visible();
         let templates_visible = self.log_templates_panel.read(cx).visible();
-        let can_export = self
-            .active_view()
-            .is_some_and(|view| view.read(cx).can_export());
+        let show_only_filtered = self.show_only_filtered;
+        // GPUI builds this popup during LogdApp::render. Snapshot the metadata
+        // up front rather than reborrowing the app entity from the menu builder.
+        let shortcut_items: BTreeMap<_, _> = if self.title_menu_open == Some(command_group) {
+            Command::ALL
+                .iter()
+                .map(|&command| {
+                    (
+                        command,
+                        (
+                            self.shortcut(command).map(Binding::keystroke),
+                            self.shortcut_enabled(command, cx),
+                        ),
+                    )
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        let item_app = app.clone();
+        let shortcut_item = move |command: Command, checked, window: &mut Window| {
+            let (binding, enabled) = &shortcut_items[&command];
+            Self::shortcut_menu_item(
+                &item_app,
+                command,
+                text(command.label(), lang),
+                binding.clone(),
+                *enabled,
+                checked,
+                window,
+            )
+        };
         let active_encoding = self
             .active_view()
             .map(|view| view.read(cx).doc().encoding());
@@ -3629,39 +3759,16 @@ impl LogdApp {
                 command_group,
                 button,
                 move |menu, window, cx| {
-                    let open_app = app.clone();
-                    let refresh_app = app.clone();
-                    let export_app = app.clone();
-                    let save_copy_app = app.clone();
                     let clear_live_log_app = app.clone();
+                    let item = |command, window: &mut Window| shortcut_item(command, false, window);
                     let menu = menu
-                        .item(PopupMenuItem::new(text(Key::Open, lang)).on_click(
-                            window.listener_for(&open_app, |this, _, window, cx| {
-                                this.dispatch(MenuCommand::Open, window, cx)
-                            }),
-                        ))
-                        .item(PopupMenuItem::new(text(Key::Refresh, lang)).on_click(
-                            window.listener_for(&refresh_app, |this, _, window, cx| {
-                                this.dispatch(MenuCommand::Refresh, window, cx)
-                            }),
-                        ))
-                        .item(
-                            PopupMenuItem::new(text(Key::Export, lang))
-                                .disabled(!can_export)
-                                .on_click(window.listener_for(
-                                    &export_app,
-                                    |this, _, window, cx| {
-                                        this.dispatch(MenuCommand::Export, window, cx)
-                                    },
-                                )),
-                        )
-                        .item(
-                            PopupMenuItem::new(text(Key::SaveEditedCopy, lang)).on_click(
-                                window.listener_for(&save_copy_app, |this, _, window, cx| {
-                                    this.dispatch(MenuCommand::SaveEditedCopy, window, cx)
-                                }),
-                            ),
-                        )
+                        .item(item(Command::Open, window))
+                        .item(item(Command::Refresh, window))
+                        .item(item(Command::Export, window))
+                        .item(item(Command::SaveEditedCopy, window))
+                        .item(item(Command::CloseTab, window))
+                        .separator()
+                        .item(item(Command::Settings, window))
                         .separator()
                         .item(
                             PopupMenuItem::new(text(Key::ClearLiveLogHistory, lang)).on_click(
@@ -3743,20 +3850,30 @@ impl LogdApp {
                 command_group,
                 button,
                 move |menu, window, _| {
-                    menu.item(
-                        PopupMenuItem::new(text(Key::LogTemplates, lang))
-                            .checked(templates_visible)
-                            .on_click(window.listener_for(&app, |this, _, window, cx| {
-                                this.dispatch(MenuCommand::ToggleLogTemplates, window, cx)
-                            })),
-                    )
-                    .item(
-                        PopupMenuItem::new(text(Key::Copy, lang))
-                            .disabled(!has_view)
-                            .on_click(window.listener_for(&app, |this, _, window, cx| {
-                                this.dispatch(MenuCommand::CopySelection, window, cx)
-                            })),
-                    )
+                    let item = &shortcut_item;
+                    menu.item(item(Command::Search, false, window))
+                        .item(item(Command::ToggleFilters, filters_visible, window))
+                        .item(item(
+                            Command::ToggleSearchResults,
+                            search_results_visible,
+                            window,
+                        ))
+                        .item(item(Command::ToggleLogTemplates, templates_visible, window))
+                        .item(item(
+                            Command::ToggleFilteredOnly,
+                            show_only_filtered,
+                            window,
+                        ))
+                        .separator()
+                        .item(item(Command::NextTab, false, window))
+                        .item(item(Command::PreviousTab, false, window))
+                        .item(
+                            PopupMenuItem::new(text(Key::Copy, lang))
+                                .disabled(!has_view)
+                                .on_click(window.listener_for(&app, |this, _, window, cx| {
+                                    this.dispatch(MenuCommand::CopySelection, window, cx)
+                                })),
+                        )
                 },
                 window,
                 cx,
@@ -3794,43 +3911,19 @@ impl LogdApp {
                 command_group,
                 button,
                 move |menu, window, _| {
-                    let add_app = app.clone();
-                    let edit_app = app.clone();
-                    let delete_app = app.clone();
-                    let save_app = app.clone();
-                    let import_app = app.clone();
-                    let menu =
-                        menu.item(PopupMenuItem::new(text(Key::ImportFilters, lang)).on_click(
-                            window.listener_for(&import_app, |this, _, window, cx| {
-                                this.dispatch(MenuCommand::ImportFilters, window, cx)
-                            }),
-                        ));
-                    menu.item(PopupMenuItem::new(text(Key::AddFilter, lang)).on_click(
-                        window.listener_for(&add_app, |this, _, window, cx| {
-                            this.dispatch(MenuCommand::AddFilter, window, cx)
-                        }),
-                    ))
-                    .item(
-                        PopupMenuItem::new(text(Key::EditFilter, lang))
-                            .disabled(!selected)
-                            .on_click(window.listener_for(&edit_app, |this, _, window, cx| {
-                                this.dispatch(MenuCommand::EditFilter, window, cx)
-                            })),
-                    )
-                    .item(
-                        PopupMenuItem::new(text(Key::DeleteFilter, lang))
-                            .disabled(!selected)
-                            .on_click(window.listener_for(&delete_app, |this, _, window, cx| {
-                                this.dispatch(MenuCommand::DeleteFilter, window, cx)
-                            })),
-                    )
-                    .item(
-                        PopupMenuItem::new(text(Key::SaveFilter, lang)).on_click(
-                            window.listener_for(&save_app, |this, _, window, cx| {
-                                this.dispatch(MenuCommand::SaveFilters, window, cx)
-                            }),
-                        ),
-                    )
+                    let item = |command, window: &mut Window| shortcut_item(command, false, window);
+                    menu.item(item(Command::ImportFilters, window))
+                        .item(item(Command::AddFilter, window))
+                        .item(item(Command::AddSelectionToFilters, window))
+                        .item(item(Command::EditFilter, window))
+                        .item(
+                            PopupMenuItem::new(text(Key::DeleteFilter, lang))
+                                .disabled(!selected)
+                                .on_click(window.listener_for(&app, |this, _, window, cx| {
+                                    this.dispatch(MenuCommand::DeleteFilter, window, cx)
+                                })),
+                        )
+                        .item(item(Command::SaveFilters, window))
                 },
                 window,
                 cx,
@@ -3847,7 +3940,7 @@ impl LogdApp {
             .label(text(Key::Settings, self.language))
             .on_click(window.listener_for(&app, |this, _, window, cx| {
                 cx.stop_propagation();
-                this.open_settings_window(window, cx);
+                this.dispatch(MenuCommand::Shortcut(Command::Settings), window, cx);
             }))
             .into_any_element()
     }
@@ -4362,18 +4455,72 @@ impl LogdApp {
             .into_any_element()
     }
 
-    pub fn render_workspace(&self, cx: &App) -> AnyElement {
-        let view = self
-            .active_view()
-            .cloned()
-            .map(IntoElement::into_any_element)
-            .unwrap_or_else(|| {
+    pub(crate) fn render_workspace(&self, app: &Entity<Self>, cx: &App) -> AnyElement {
+        if let Some(view) = self.active_view() {
+            return view.clone().into_any_element();
+        }
+        let palette = theme::palette(cx);
+        let actions = [
+            (Command::Open, IconName::FileText),
+            (Command::ImportFilters, IconName::FolderOpen),
+            (Command::Search, IconName::Search),
+            (Command::ToggleFilters, IconName::PanelLeft),
+            (Command::Settings, IconName::Settings),
+        ];
+        div()
+            .id("workspace-shortcuts")
+            .size_full()
+            .bg(palette.background)
+            .overflow_y_scroll()
+            .child(
                 div()
-                    .size_full()
-                    .bg(theme::palette(cx).background)
-                    .into_any_element()
-            });
-        view
+                    .w_full()
+                    .min_h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        v_flex()
+                            .w(px(340.))
+                            .max_w_full()
+                            .px_3()
+                            .py_0p5()
+                            .gap_0p5()
+                            .children(actions.into_iter().map(|(command, icon)| {
+                                let app = app.downgrade();
+                                let label = text(command.label(), self.language);
+                                let kbd = self
+                                    .shortcut(command)
+                                    .map(|binding| Kbd::new(binding.keystroke()));
+                                Button::new(("workspace-shortcut", command as usize))
+                                    .ghost()
+                                    .small()
+                                    .h(px(24.))
+                                    .w_full()
+                                    .px_2()
+                                    .accessibility_label(label)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_3()
+                                            .items_center()
+                                            .child(Icon::new(icon).small())
+                                            .child(div().flex_1().text_left().child(label))
+                                            .children(kbd),
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let _ = app.update(cx, |app, cx| {
+                                            app.dispatch(
+                                                MenuCommand::Shortcut(command),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub fn render_regex_table(
@@ -5546,7 +5693,9 @@ impl Render for LogdApp {
             .track_focus(&self.focus)
             .size_full()
             .bg(palette.background)
-            .on_key_down(cx.listener(Self::on_key))
+            // Run application commands before the log row's raw key handler
+            // can discard a text selection, but after GPUI's editor bindings.
+            .capture_key_down(cx.listener(Self::on_key))
             .child(title)
             .when(!self.tabs.is_empty(), |root| root.child(tabs))
             .child(

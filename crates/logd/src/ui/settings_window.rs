@@ -1,15 +1,21 @@
 //! Non-modal desktop preferences, using the Kit's two-pane settings view.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::group_box::GroupBoxVariant;
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::link::Link;
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
-use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _, ThemeMode};
+use gpui_kit::component::{
+    h_flex, v_flex, Disableable as _, Icon, IconName, Sizable as _, ThemeMode,
+};
 
-use crate::app::LogdApp;
+use crate::app::{LogdApp, ShortcutEditError};
 use crate::i18n::{text, Key, Language, LanguagePreference};
+use crate::shortcuts::{Binding, Command};
 use crate::theme::{self, ThemePreference, ThemePreferenceMode};
 use crate::ui::title_bar;
 
@@ -23,16 +29,48 @@ pub(crate) struct SettingsWindow {
     title_language: Option<Language>,
     language_save_failed: bool,
     theme_save_failed: bool,
+    shortcut_focus: FocusHandle,
+    recording: Option<Command>,
+    shortcut_feedback: Option<(Command, ShortcutFeedback)>,
+}
+
+#[derive(Clone, Copy)]
+enum ShortcutFeedback {
+    Invalid,
+    Conflict(Command),
+    SaveFailed,
 }
 
 impl SettingsWindow {
-    pub(crate) fn new(app: WeakEntity<LogdApp>, main_window: AnyWindowHandle) -> Self {
+    pub(crate) fn new(
+        app: WeakEntity<LogdApp>,
+        main_window: AnyWindowHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let shortcut_focus = cx.focus_handle();
+        cx.on_blur(&shortcut_focus, window, |this, _, cx| {
+            if this.recording.take().is_some() {
+                this.shortcut_feedback = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.recording.is_some() {
+                this.cancel_recording(window, cx);
+            }
+        })
+        .detach();
         Self {
             app,
             main_window,
             title_language: None,
             language_save_failed: false,
             theme_save_failed: false,
+            shortcut_focus,
+            recording: None,
+            shortcut_feedback: None,
         }
     }
 
@@ -204,6 +242,210 @@ impl SettingsWindow {
             .group(group)
     }
 
+    fn cancel_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording = None;
+        self.shortcut_feedback = None;
+        if self.shortcut_focus.is_focused(window) {
+            window.blur(cx);
+        }
+        cx.notify();
+    }
+
+    fn edit_shortcut(
+        &mut self,
+        command: Command,
+        binding: Option<Binding>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self
+            .app
+            .update(cx, |app, cx| app.edit_shortcut(command, binding, cx));
+        let feedback = match result {
+            Ok(Ok(())) => {
+                self.cancel_recording(window, cx);
+                return;
+            }
+            Ok(Err(ShortcutEditError::Conflict(other))) => ShortcutFeedback::Conflict(other),
+            _ => ShortcutFeedback::SaveFailed,
+        };
+        self.shortcut_feedback = Some((command, feedback));
+        cx.notify();
+    }
+
+    fn record_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(command) = self
+            .recording
+            .filter(|_| self.shortcut_focus.is_focused(window))
+        else {
+            return;
+        };
+        cx.stop_propagation();
+        if event.is_held {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => self.cancel_recording(window, cx),
+            "control" | "ctrl" | "shift" | "alt" | "platform" | "cmd" | "function" => {}
+            _ => {
+                if let Some(binding) = Binding::from_event(event) {
+                    self.edit_shortcut(command, Some(binding), window, cx);
+                } else {
+                    self.shortcut_feedback = Some((command, ShortcutFeedback::Invalid));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn shortcuts_page(&self, app: &LogdApp, language: Language, cx: &Context<Self>) -> SettingPage {
+        let view = cx.weak_entity();
+        let rows = Command::ALL.iter().map(|&command| {
+            let binding = app.shortcut(command).cloned();
+            let is_default = binding == command.default_binding();
+            let recording = self.recording == Some(command);
+            let focus = self.shortcut_focus.clone();
+            let view = view.clone();
+            let feedback = self
+                .shortcut_feedback
+                .filter(|(row, _)| *row == command)
+                .map(|(_, error)| match error {
+                    ShortcutFeedback::Invalid => text(Key::ShortcutInvalid, language).to_owned(),
+                    ShortcutFeedback::SaveFailed => {
+                        text(Key::ShortcutSaveFailed, language).to_owned()
+                    }
+                    ShortcutFeedback::Conflict(other) => text(Key::ShortcutConflict, language)
+                        .replace("{command}", text(other.label(), language)),
+                });
+            SettingItem::render(move |_, _, cx| {
+                let palette = theme::palette(cx);
+                let label = text(command.label(), language);
+                let change = view.clone();
+                let clear = view.clone();
+                let reset = view.clone();
+                let capture = view.clone();
+                let id = command as usize;
+                let field = if recording {
+                    div()
+                        .text_color(palette.foreground)
+                        .child(text(Key::ShortcutPressKeys, language))
+                        .into_any_element()
+                } else if let Some(binding) = &binding {
+                    Kbd::new(binding.keystroke()).into_any_element()
+                } else {
+                    div()
+                        .text_color(palette.muted)
+                        .child(text(Key::ShortcutUnassigned, language))
+                        .into_any_element()
+                };
+                div()
+                    .id(("shortcut-row", id))
+                    .when(recording, |row| {
+                        row.track_focus(&focus)
+                            .capture_key_down(move |event, window, cx| {
+                                let _ = capture
+                                    .update(cx, |view, cx| view.record_shortcut(event, window, cx));
+                            })
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .text_sm()
+                                    .child(div().child(label))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .child(div().min_w(px(68.)).text_right().child(field))
+                                            .child(
+                                                Button::new(("edit", id))
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label(text(
+                                                        if recording {
+                                                            Key::Cancel
+                                                        } else {
+                                                            Key::ShortcutChange
+                                                        },
+                                                        language,
+                                                    ))
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = change.update(cx, |view, cx| {
+                                                            if view.recording == Some(command) {
+                                                                view.cancel_recording(window, cx);
+                                                            } else {
+                                                                view.recording = Some(command);
+                                                                view.shortcut_feedback = None;
+                                                                window.focus(
+                                                                    &view.shortcut_focus,
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new(("clear", id))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(text(Key::ShortcutClear, language))
+                                                    .disabled(binding.is_none())
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = clear.update(cx, |view, cx| {
+                                                            view.cancel_recording(window, cx);
+                                                            view.edit_shortcut(
+                                                                command, None, window, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new(("reset", id))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(text(Key::ShortcutReset, language))
+                                                    .disabled(is_default)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = reset.update(cx, |view, cx| {
+                                                            view.cancel_recording(window, cx);
+                                                            view.edit_shortcut(
+                                                                command,
+                                                                command.default_binding(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .when_some(feedback.clone(), |card, message| {
+                                card.child(
+                                    div().text_sm().text_color(palette.danger).child(message),
+                                )
+                            }),
+                    )
+            })
+        });
+        SettingPage::new(text(Key::SettingsShortcuts, language))
+            .icon(IconName::SquareTerminal)
+            .description(text(Key::ShortcutHelp, language))
+            .group(SettingGroup::new().items(rows))
+    }
+
     fn about_page(&self, language: Language) -> SettingPage {
         let app = self.app.clone();
         SettingPage::new(text(Key::About, language))
@@ -284,12 +526,13 @@ impl Render for SettingsWindow {
                 div().flex_1().min_h_0().w_full().child(
                     Settings::new("logd-settings")
                         .searchable(false)
-                        .sidebar_width(px(190.))
+                        .sidebar_width(px(208.))
                         .sidebar_size_range(px(144.)..px(240.))
                         .with_group_variant(GroupBoxVariant::Outline)
                         .pages([
                             self.general_page(app, language, cx),
                             self.appearance_page(app, language, cx),
+                            self.shortcuts_page(app, language, cx),
                             self.about_page(language),
                         ]),
                 ),

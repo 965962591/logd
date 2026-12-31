@@ -19,6 +19,7 @@ mod log_view;
 mod platform;
 mod regex_table;
 mod settings;
+mod shortcuts;
 mod theme;
 mod ui;
 mod updater;
