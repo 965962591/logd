@@ -18,7 +18,7 @@ use gpui_kit::component::dock::{
     DockContext, DockSkin, DropIndicator, NodeId, Panel, PanelControl, PanelEvent, PanelHandle,
     PanelInfo, PanelState, TabGroupContext, TabGroupRenderer,
 };
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
@@ -511,9 +511,41 @@ pub struct FilterPanel {
     visible: bool,
     columns: u16,
     collapsed_groups: HashSet<String>,
+    group_rename: Option<FilterGroupRename>,
     pub(crate) drag_preview: Option<FilterDragPreview>,
     pub(crate) group_bounds: Vec<(String, Bounds<Pixels>)>,
     pub(crate) row_bounds: Vec<(usize, Bounds<Pixels>)>,
+}
+
+pub(crate) struct FilterGroupRename {
+    pub(crate) group: String,
+    input: Entity<InputState>,
+    error: Option<Key>,
+}
+
+impl FilterGroupRename {
+    pub(crate) fn render(&self, lang: Language, cx: &Context<FilterPanel>) -> impl IntoElement {
+        let danger = theme::palette(cx).danger;
+        v_flex()
+            .min_w_0()
+            .flex_1()
+            .gap_1()
+            .on_action(cx.listener(|panel, _: &Escape, window, cx| {
+                cx.stop_propagation();
+                panel.cancel_filter_group_rename(cx);
+                window.focus(&panel.focus, cx);
+            }))
+            .on_action(|_: &Enter, _, cx| cx.stop_propagation())
+            .child(Input::new(&self.input).small())
+            .when_some(self.error, |editor, error| {
+                editor.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(danger)
+                        .child(text(error, lang)),
+                )
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -545,6 +577,7 @@ impl FilterPanel {
             visible: true,
             columns: 1,
             collapsed_groups: HashSet::new(),
+            group_rename: None,
             drag_preview: None,
             group_bounds: Vec::new(),
             row_bounds: Vec::new(),
@@ -558,6 +591,9 @@ impl FilterPanel {
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible != visible {
             self.visible = visible;
+            if !visible {
+                self.cancel_filter_group_rename(cx);
+            }
             cx.notify();
         }
     }
@@ -575,6 +611,76 @@ impl FilterPanel {
             self.collapsed_groups.remove(&group);
         }
         cx.notify();
+    }
+
+    pub(crate) fn begin_filter_group_rename(
+        &mut self,
+        group: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(group.clone()));
+        cx.subscribe_in(
+            &input,
+            window,
+            |panel, input, event: &InputEvent, window, cx| {
+                let Some(draft) = panel
+                    .group_rename
+                    .as_mut()
+                    .filter(|draft| draft.input == *input)
+                else {
+                    return;
+                };
+                match event {
+                    InputEvent::PressEnter { .. } => panel.commit_filter_group_rename(window, cx),
+                    InputEvent::Blur => panel.cancel_filter_group_rename(cx),
+                    InputEvent::Change if draft.error.take().is_some() => cx.notify(),
+                    _ => {}
+                }
+            },
+        )
+        .detach();
+        self.group_rename = Some(FilterGroupRename {
+            group,
+            input: input.clone(),
+            error: None,
+        });
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        input.update(cx, |input, cx| input.select_all(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_filter_group_rename(&mut self, cx: &mut Context<Self>) {
+        if self.group_rename.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn commit_filter_group_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(draft), Some(app)) = (self.group_rename.as_mut(), self.app.upgrade()) else {
+            return;
+        };
+        let value = draft.input.read(cx).value();
+        let name = value.trim();
+        match app.update(cx, |app, cx| {
+            app.rename_filter_group(&draft.group, name, cx)
+        }) {
+            Ok(changed) => {
+                if changed {
+                    let was_collapsed = self.collapsed_groups.remove(&draft.group);
+                    self.collapsed_groups.remove(name);
+                    if was_collapsed {
+                        self.collapsed_groups.insert(name.to_owned());
+                    }
+                }
+                self.cancel_filter_group_rename(cx);
+                window.focus(&self.focus, cx);
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                cx.notify();
+            }
+        }
     }
 
     /// On the UI thread, expand the destination group for a saved rule.
@@ -728,6 +834,7 @@ impl Render for FilterPanel {
                     self.columns,
                     self.collapsed_groups.clone(),
                     self.drag_preview.clone(),
+                    self.group_rename.as_ref(),
                     window,
                     cx,
                 )

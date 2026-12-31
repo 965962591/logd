@@ -172,6 +172,9 @@ pub enum Key {
     FilterGroupPlaceholder,
     FilterExistingGroups,
     Ungrouped,
+    RenameFilterGroup,
+    FilterGroupNameEmpty,
+    FilterGroupNameExists,
     DragFilterGroup,
     ForegroundColor,
     BackgroundColor,
@@ -463,6 +466,12 @@ pub fn text(key: Key, lang: Language) -> &'static str {
         (Key::FilterExistingGroups, Language::EnUs) => "Existing groups (click to use)",
         (Key::Ungrouped, Language::ZhCn) => "未分组",
         (Key::Ungrouped, Language::EnUs) => "Ungrouped",
+        (Key::RenameFilterGroup, Language::ZhCn) => "编辑分组名",
+        (Key::RenameFilterGroup, Language::EnUs) => "Rename group",
+        (Key::FilterGroupNameEmpty, Language::ZhCn) => "分组名不能为空",
+        (Key::FilterGroupNameEmpty, Language::EnUs) => "Group name cannot be empty",
+        (Key::FilterGroupNameExists, Language::ZhCn) => "分组名已存在",
+        (Key::FilterGroupNameExists, Language::EnUs) => "Group name already exists",
         (Key::DragFilterGroup, Language::ZhCn) => "拖动调整分组显示顺序",
         (Key::DragFilterGroup, Language::EnUs) => "Drag to change the group display order",
         (Key::ForegroundColor, Language::ZhCn) => "字体颜色",
@@ -705,6 +714,23 @@ pub fn text(key: Key, lang: Language) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn i18n_filter_group_rename_messages_match_both_locales() {
+        for (lang, resource) in [
+            (Language::ZhCn, include_str!("../locales/zh-CN.toml")),
+            (Language::EnUs, include_str!("../locales/en-US.toml")),
+        ] {
+            for (key, id) in [
+                (Key::RenameFilterGroup, "rename_filter_group"),
+                (Key::FilterGroupNameEmpty, "filter_group_name_empty"),
+                (Key::FilterGroupNameExists, "filter_group_name_exists"),
+            ] {
+                let entry = format!("{id} = {:?}", text(key, lang));
+                assert!(resource.lines().any(|line| line == entry), "{entry}");
+            }
+        }
+    }
 
     #[test]
     fn i18n_uses_explicit_language_before_environment() {

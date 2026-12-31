@@ -46,8 +46,8 @@ use crate::log_view::{filter_keyword, AddFilterFromSelection, Loaded, LogView, M
 use crate::shortcuts::{Binding, Command, Shortcuts};
 use crate::theme::{self, ThemePreference};
 use crate::ui::dock::{
-    logd_dock_area, register_logd_panels, FilterDragPreview, FilterPanel, LogPanel,
-    LogTemplatesPanel, MarkPanel, RegexTablePanel, SearchResultsPanel,
+    logd_dock_area, register_logd_panels, FilterDragPreview, FilterGroupRename, FilterPanel,
+    LogPanel, LogTemplatesPanel, MarkPanel, RegexTablePanel, SearchResultsPanel,
 };
 use crate::ui::{settings_window::SettingsWindow, title_bar};
 use crate::updater::{UpdateEvent, UpdateStatus};
@@ -433,6 +433,7 @@ pub struct LogdApp {
     filter_editor_open: bool,
     show_filter_match_position: bool,
     filter_group_order: Vec<String>,
+    staged_filter_group_order: Option<Vec<String>>,
     dock_area: Entity<DockArea>,
     tab_scroll: ScrollHandle,
     log_panel: Entity<LogPanel>,
@@ -746,6 +747,7 @@ impl LogdApp {
             filter_editor_open: false,
             show_filter_match_position: true,
             filter_group_order: crate::settings::load_filter_group_order(),
+            staged_filter_group_order: None,
             dock_area,
             tab_scroll: ScrollHandle::new(),
             log_panel,
@@ -2098,6 +2100,36 @@ impl LogdApp {
         self.filters_changed(cx);
     }
 
+    fn filter_group_order(&self) -> &[String] {
+        self.staged_filter_group_order
+            .as_deref()
+            .unwrap_or(&self.filter_group_order)
+    }
+
+    pub(crate) fn rename_filter_group(
+        &mut self,
+        old: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, Key> {
+        if !rename_filter_group_members(&mut self.filters, old, name)? {
+            return Ok(false);
+        }
+        let order = self
+            .staged_filter_group_order
+            .get_or_insert_with(|| self.filter_group_order.clone());
+        rename_filter_group_in_order(order, old, name.trim());
+        // Group names are display metadata, not matcher input. Keep current hits and jobs.
+        cx.notify();
+        Ok(true)
+    }
+
+    fn reset_filter_group_rename(&mut self, cx: &mut Context<Self>) {
+        self.staged_filter_group_order = None;
+        self.filter_panel
+            .update(cx, |panel, cx| panel.cancel_filter_group_rename(cx));
+    }
+
     fn reorder_filter_group(
         &mut self,
         from: &str,
@@ -2105,12 +2137,12 @@ impl LogdApp {
         after: bool,
         cx: &mut Context<Self>,
     ) {
-        let groups = filter_groups_in_display_order(&self.filters, &self.filter_group_order);
+        let groups = filter_groups_in_display_order(&self.filters, self.filter_group_order());
         let Some(visible) = reordered_group_names(&groups, from, target, after) else {
             return;
         };
         // Only alter the presentation. Filter indices also decide overlapping highlight priority.
-        let mut order = self.filter_group_order.clone();
+        let mut order = self.filter_group_order().to_vec();
         for (name, _) in &groups {
             if !order.contains(name) {
                 order.push(name.clone());
@@ -2125,8 +2157,12 @@ impl LogdApp {
                     .clone();
             }
         }
-        _ = crate::settings::save_filter_group_order(&order);
-        self.filter_group_order = order;
+        if self.staged_filter_group_order.is_some() {
+            self.staged_filter_group_order = Some(order);
+        } else {
+            _ = crate::settings::save_filter_group_order(&order);
+            self.filter_group_order = order;
+        }
         cx.notify();
     }
 
@@ -2304,6 +2340,7 @@ impl LogdApp {
     fn load_tat(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         match TatFile::load(path) {
             Ok(tat) => {
+                self.reset_filter_group_rename(cx);
                 self.filters = tat.filters;
                 self.show_only_filtered = tat.show_only_filtered;
                 // `.tat` is a compatibility import. Subsequent saves use the
@@ -2332,6 +2369,7 @@ impl LogdApp {
     fn load_logd(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         match LogdFile::load(path) {
             Ok(file) => {
+                self.reset_filter_group_rename(cx);
                 self.filters = file.filters;
                 self.show_only_filtered = file.show_only_filtered;
                 self.tat_path = Some(path.to_path_buf());
@@ -2434,6 +2472,10 @@ impl LogdApp {
                 self.tat_path = Some(path.clone());
                 self.saved_filters = self.filters.clone();
                 self.saved_show_only_filtered = self.show_only_filtered;
+                if let Some(order) = self.staged_filter_group_order.take() {
+                    _ = crate::settings::save_filter_group_order(&order);
+                    self.filter_group_order = order;
+                }
                 format!(
                     "{}: {}",
                     text(Key::SaveFilter, self.language),
@@ -2977,6 +3019,7 @@ impl LogdApp {
             .filter(|filter| filter.is_active())
             .cloned()
             .map(|mut filter| {
+                filter.group.clear();
                 filter.regex_highlight = RegexHighlight::default();
                 filter
             })
@@ -4658,6 +4701,7 @@ impl LogdApp {
         columns: u16,
         collapsed_groups: HashSet<String>,
         drag_preview: Option<FilterDragPreview>,
+        group_rename: Option<&FilterGroupRename>,
         window: &mut Window,
         cx: &mut Context<FilterPanel>,
     ) -> AnyElement {
@@ -4717,7 +4761,7 @@ impl LogdApp {
             )
         };
 
-        let groups = filter_groups_in_display_order(&filters, &app.read(cx).filter_group_order);
+        let groups = filter_groups_in_display_order(&filters, app.read(cx).filter_group_order());
         let can_reorder_groups = groups.len() > 1;
         let cancel_app = app.clone();
         let reset_fore_app = app.clone();
@@ -5099,6 +5143,8 @@ impl LogdApp {
                     .children(groups.into_iter().map(
                         |(group_name, indices)| {
                             let collapsed = collapsed_groups.contains(&group_name);
+                            let editor = group_rename.filter(|draft| draft.group == group_name);
+                            let can_drag = can_reorder_groups && editor.is_none();
                             let label = if group_name.is_empty() {
                                 text(Key::Ungrouped, lang).to_string()
                             } else {
@@ -5123,57 +5169,78 @@ impl LogdApp {
                                 Some(FilterDragPreview::Filter { before: None, group, .. }) if group == &group_name => Some(true),
                                 _ => None,
                             };
+                            let header = h_flex()
+                                .id(SharedString::from(format!("filter-group:{group_name}")))
+                                .w_full()
+                                .px_2()
+                                .gap_1()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(palette.border)
+                                .when(preview_group, |header| header.bg(palette.selection))
+                                .when(can_drag, |header| {
+                                    header.cursor_grab().child(control_tooltip("filter-group-grip", text(Key::DragFilterGroup, lang), filter_group_grip(palette.muted)))
+                                })
+                                .child(
+                                    Icon::new(if collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .xsmall(),
+                                )
+                                .when_some(editor, |header, editor| header.py_1().child(editor.render(lang, cx)))
+                                .when(editor.is_none(), |header| {
+                                    header
+                                        .h(px(30.))
+                                        .role(Role::Button)
+                                        .aria_label(label.clone())
+                                        .when(!can_drag, |header| header.cursor_pointer())
+                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                                        .on_click(move |_, _, cx| {
+                                            toggle_panel
+                                                .update(cx, |panel, cx| panel.toggle_group(toggle_group.clone(), cx))
+                                                .ok();
+                                        })
+                                })
+                                .child(
+                                    div()
+                                        .ml_auto()
+                                        .text_size(px(10.))
+                                        .text_color(palette.muted)
+                                        .child(indices.len().to_string()),
+                                )
+                                .when(can_drag, |header| {
+                                    header.on_drag(group_drag, move |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                                });
+                            let header = if editor.is_some() {
+                                header.on_mouse_down_out(cx.listener(|panel, _, _, cx| {
+                                    panel.cancel_filter_group_rename(cx);
+                                })).into_any_element()
+                            } else if !group_name.is_empty() {
+                                let rename_panel = filter_panel.clone();
+                                header.context_menu(move |menu, _, _| {
+                                    let rename_panel = rename_panel.clone();
+                                    let group = group_name.clone();
+                                    menu.item(PopupMenuItem::new(text(Key::RenameFilterGroup, lang)).on_click(move |_, window, cx| {
+                                        let rename_panel = rename_panel.clone();
+                                        let group = group.clone();
+                                        // Focus the input once the context menu has dismissed.
+                                        window.defer(cx, move |window, cx| {
+                                            rename_panel.update(cx, |panel, cx| panel.begin_filter_group_rename(group, window, cx)).ok();
+                                        });
+                                    }))
+                                }).into_any_element()
+                            } else {
+                                header.into_any_element()
+                            };
                             v_flex()
                                 .w_full()
                                 .relative()
                                 .on_prepaint(move |bounds, _, cx| {
                                     bounds_panel.update(cx, |panel, _| panel.group_bounds.push((bounds_group.clone(), bounds))).ok();
                                 })
-                                .child(
-                                    h_flex()
-                                        .id(SharedString::from(format!("filter-group:{group_name}")))
-                                        .role(Role::Button)
-                                        .aria_label(label.clone())
-                                        .w_full()
-                                        .h(px(30.))
-                                        .px_2()
-                                        .gap_1()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .when(can_reorder_groups, |header| header.cursor_grab())
-                                        .border_b_1()
-                                        .border_color(palette.border)
-                                        .when(preview_group, |header| header.bg(palette.selection))
-                                        .when(can_reorder_groups, |header| {
-                                            header.child(control_tooltip("filter-group-grip", text(Key::DragFilterGroup, lang), filter_group_grip(palette.muted)))
-                                        })
-                                        .child(
-                                            Icon::new(if collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .xsmall(),
-                                        )
-                                        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
-                                        .child(
-                                            div()
-                                                .ml_auto()
-                                                .text_size(px(10.))
-                                                .text_color(palette.muted)
-                                                .child(indices.len().to_string()),
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            toggle_panel
-                                                .update(cx, |panel, cx| {
-                                                    panel.toggle_group(toggle_group.clone(), cx)
-                                                })
-                                                .ok();
-                                        })
-                                        .when(can_reorder_groups, |header| {
-                                            header.on_drag(group_drag, move |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-                                        }),
-                                )
+                                .child(header)
                                 .when(!collapsed, |section| {
                                     section.child(
                                         div()
@@ -5834,6 +5901,38 @@ fn filter_groups(filters: &[FilterSpec]) -> Vec<(String, Vec<usize>)> {
         }
     }
     groups
+}
+
+fn rename_filter_group_members(
+    filters: &mut [FilterSpec],
+    old: &str,
+    name: &str,
+) -> Result<bool, Key> {
+    let name = name.trim();
+    if old.is_empty() || name == old || !filters.iter().any(|filter| filter.group.trim() == old) {
+        return Ok(false);
+    }
+    if name.is_empty() {
+        return Err(Key::FilterGroupNameEmpty);
+    }
+    if filters.iter().any(|filter| filter.group.trim() == name) {
+        return Err(Key::FilterGroupNameExists);
+    }
+    for filter in filters
+        .iter_mut()
+        .filter(|filter| filter.group.trim() == old)
+    {
+        filter.group = name.to_string();
+    }
+    Ok(true)
+}
+
+fn rename_filter_group_in_order(order: &mut Vec<String>, old: &str, name: &str) {
+    // The destination may be an old, absent group with a cached position.
+    order.retain(|group| group != name);
+    if let Some(group) = order.iter_mut().find(|group| group.as_str() == old) {
+        *group = name.to_string();
+    }
 }
 
 fn filter_groups_in_display_order(
@@ -6628,7 +6727,7 @@ pub fn run(initial: Vec<PathBuf>) {
 mod tests {
     use std::sync::Arc;
 
-    use logd_core::{FilterSpec, RegexHighlight};
+    use logd_core::{FilterSpec, LogdFile, RegexHighlight, TatFile};
 
     use crate::i18n::{text, Key, Language};
     use crate::ui::dock::FilterDragPreview;
@@ -6636,8 +6735,9 @@ mod tests {
     use super::{
         adjacent_search_match, filter_drop_target, filter_group_drop_target, filter_groups,
         filter_groups_in_display_order, filter_regex_error, group, next_filter_in_group,
-        parse_search_expression, reordered_filter_indices, reordered_group_names,
-        search_tree_file_row_count, SearchExpression,
+        parse_search_expression, rename_filter_group_in_order, rename_filter_group_members,
+        reordered_filter_indices, reordered_group_names, search_tree_file_row_count,
+        SearchExpression,
     };
 
     #[test]
@@ -6657,6 +6757,129 @@ mod tests {
             );
             rule.regex_highlight = RegexHighlight::from_numbers("1,3");
         }
+    }
+
+    #[test]
+    fn filter_group_rename_changes_only_the_group_of_every_member() {
+        let mut filters = vec![
+            FilterSpec {
+                text: "first".into(),
+                group: "Camera".into(),
+                ..Default::default()
+            },
+            FilterSpec {
+                text: "second".into(),
+                group: "Audio".into(),
+                ..Default::default()
+            },
+            FilterSpec {
+                text: "third".into(),
+                group: " Camera ".into(),
+                ..Default::default()
+            },
+            FilterSpec::default(),
+        ];
+        let mut expected = filters.clone();
+        expected[0].group = "主摄".into();
+        expected[2].group = "主摄".into();
+        assert!(matches!(
+            rename_filter_group_members(&mut filters, "Camera", " 主摄 "),
+            Ok(true)
+        ));
+        assert_eq!(filters, expected);
+    }
+
+    #[test]
+    fn filter_group_rename_rejection_and_no_op_leave_members_unchanged() {
+        let source = vec![
+            FilterSpec {
+                group: "Camera".into(),
+                ..Default::default()
+            },
+            FilterSpec {
+                group: " Audio ".into(),
+                ..Default::default()
+            },
+            FilterSpec::default(),
+        ];
+        let mut filters = source.clone();
+        for (old, name, expected) in [
+            ("Camera", "  ", Err(Key::FilterGroupNameEmpty)),
+            ("Camera", " Audio ", Err(Key::FilterGroupNameExists)),
+            ("Camera", " Camera ", Ok(false)),
+            ("", "Unnamed", Ok(false)),
+            ("Missing", "New", Ok(false)),
+        ] {
+            assert!(
+                rename_filter_group_members(&mut filters, old, name) == expected,
+                "{old:?} → {name:?}"
+            );
+            assert_eq!(filters, source);
+        }
+    }
+
+    #[test]
+    fn filter_group_rename_round_trips_through_both_filter_formats() {
+        let mut logd = LogdFile {
+            filters: vec![FilterSpec {
+                text: "preview".into(),
+                group: "Camera".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            rename_filter_group_members(&mut logd.filters, "Camera", "主摄 & RAW"),
+            Ok(true)
+        ));
+        let tat = TatFile::from(logd.clone());
+        assert_eq!(
+            LogdFile::parse(logd.to_json().as_bytes()).unwrap().filters,
+            logd.filters
+        );
+        assert_eq!(
+            TatFile::parse(tat.to_xml().as_bytes()).unwrap().filters[0].group,
+            "主摄 & RAW"
+        );
+    }
+
+    #[test]
+    fn filter_group_rename_keeps_the_display_slot_despite_a_stale_destination() {
+        let mut filters = vec![
+            FilterSpec {
+                group: "Camera".into(),
+                ..Default::default()
+            },
+            FilterSpec {
+                group: "Audio".into(),
+                ..Default::default()
+            },
+            FilterSpec {
+                group: "Network".into(),
+                ..Default::default()
+            },
+        ];
+        let mut order = vec!["Front".into(), "Network".into(), "Camera".into()];
+        assert!(matches!(
+            rename_filter_group_members(&mut filters, "Camera", "Front"),
+            Ok(true)
+        ));
+        rename_filter_group_in_order(&mut order, "Camera", "Front");
+        assert_eq!(order, ["Network", "Front"]);
+        assert!(matches!(
+            rename_filter_group_members(&mut filters, "Audio", "Video"),
+            Ok(true)
+        ));
+        rename_filter_group_in_order(&mut order, "Audio", "Video");
+        let groups = filter_groups_in_display_order(&filters, &order);
+        assert_eq!(
+            groups,
+            vec![
+                ("Network".into(), vec![2]),
+                ("Front".into(), vec![0]),
+                ("Video".into(), vec![1])
+            ]
+        );
     }
 
     #[test]
