@@ -291,6 +291,9 @@ impl SettingsWindow {
         }
         match event.keystroke.key.as_str() {
             "escape" => self.cancel_recording(window, cx),
+            "backspace" | "delete" if !event.keystroke.modifiers.modified() => {
+                self.edit_shortcut(command, None, window, cx);
+            }
             "control" | "ctrl" | "shift" | "alt" | "platform" | "cmd" | "function" => {}
             _ => {
                 if let Some(binding) = Binding::from_event(event) {
@@ -326,17 +329,19 @@ impl SettingsWindow {
                 let palette = theme::palette(cx);
                 let label = text(command.label(), language);
                 let change = view.clone();
-                let clear = view.clone();
                 let reset = view.clone();
                 let capture = view.clone();
                 let id = command as usize;
+                let change_label = text(Key::ShortcutChange, language);
+                let reset_label = text(Key::ShortcutReset, language);
                 let field = if recording {
                     div()
-                        .text_color(palette.foreground)
                         .child(text(Key::ShortcutPressKeys, language))
                         .into_any_element()
                 } else if let Some(binding) = &binding {
-                    Kbd::new(binding.keystroke()).into_any_element()
+                    Kbd::new(binding.keystroke())
+                        .appearance(false)
+                        .into_any_element()
                 } else {
                     div()
                         .text_color(palette.muted)
@@ -365,58 +370,37 @@ impl SettingsWindow {
                                     .child(div().child(label))
                                     .child(
                                         h_flex()
-                                            .gap_2()
-                                            .flex_wrap()
+                                            .gap_1()
                                             .items_center()
-                                            .child(div().min_w(px(68.)).text_right().child(field))
                                             .child(
                                                 Button::new(("edit", id))
                                                     .outline()
-                                                    .xsmall()
-                                                    .label(text(
-                                                        if recording {
-                                                            Key::Cancel
-                                                        } else {
-                                                            Key::ShortcutChange
-                                                        },
-                                                        language,
+                                                    .small()
+                                                    .min_w(px(112.))
+                                                    .when(recording, |button| button.primary())
+                                                    .accessibility_label(format!(
+                                                        "{change_label}: {label}"
                                                     ))
+                                                    .tooltip(change_label)
+                                                    .child(field)
                                                     .on_click(move |_, window, cx| {
                                                         let _ = change.update(cx, |view, cx| {
-                                                            if view.recording == Some(command) {
-                                                                view.cancel_recording(window, cx);
-                                                            } else {
-                                                                view.recording = Some(command);
-                                                                view.shortcut_feedback = None;
-                                                                window.focus(
-                                                                    &view.shortcut_focus,
-                                                                    cx,
-                                                                );
-                                                                cx.notify();
-                                                            }
-                                                        });
-                                                    }),
-                                            )
-                                            .child(
-                                                Button::new(("clear", id))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label(text(Key::ShortcutClear, language))
-                                                    .disabled(binding.is_none())
-                                                    .on_click(move |_, window, cx| {
-                                                        let _ = clear.update(cx, |view, cx| {
-                                                            view.cancel_recording(window, cx);
-                                                            view.edit_shortcut(
-                                                                command, None, window, cx,
-                                                            );
+                                                            view.recording = Some(command);
+                                                            view.shortcut_feedback = None;
+                                                            window.focus(&view.shortcut_focus, cx);
+                                                            cx.notify();
                                                         });
                                                     }),
                                             )
                                             .child(
                                                 Button::new(("reset", id))
                                                     .ghost()
-                                                    .xsmall()
-                                                    .label(text(Key::ShortcutReset, language))
+                                                    .small()
+                                                    .icon(IconName::RotateCw)
+                                                    .accessibility_label(format!(
+                                                        "{reset_label}: {label}"
+                                                    ))
+                                                    .tooltip(reset_label)
                                                     .disabled(is_default)
                                                     .on_click(move |_, window, cx| {
                                                         let _ = reset.update(cx, |view, cx| {

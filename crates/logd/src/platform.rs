@@ -47,7 +47,7 @@ pub(crate) fn settings_window_options(
         }),
         window_bounds: Some(gpui::WindowBounds::centered(
             owner.display(cx).map(|display| display.id()),
-            size(px(790.), px(550.)),
+            size(px(640.), px(460.)),
             cx,
         )),
         window_min_size: Some(size(px(560.), px(380.))),
