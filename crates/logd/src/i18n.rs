@@ -12,21 +12,79 @@ pub enum Language {
 
 impl Language {
     pub fn from_env() -> Self {
-        let value = std::env::var("LOGD_LANG")
-            .or_else(|_| std::env::var("LANG"))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if value.starts_with("en") {
-            Self::EnUs
-        } else {
-            Self::ZhCn
+        Self::from_environment(
+            std::env::var("LOGD_LANG").ok().as_deref(),
+            std::env::var("LANG").ok().as_deref(),
+        )
+    }
+
+    fn from_environment(logd_lang: Option<&str>, lang: Option<&str>) -> Self {
+        let language = |locale: &str| {
+            let prefix = locale.trim().split(['-', '_', '.', '@']).next()?;
+            if prefix.eq_ignore_ascii_case("en") {
+                Some(Self::EnUs)
+            } else if prefix.eq_ignore_ascii_case("zh") {
+                Some(Self::ZhCn)
+            } else {
+                None
+            }
+        };
+        logd_lang
+            .and_then(language)
+            .or_else(|| lang.and_then(language))
+            .unwrap_or(Self::ZhCn)
+    }
+
+    pub(crate) fn component_locale(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::EnUs => "en",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LanguagePreference {
+    #[default]
+    System,
+    ZhCn,
+    EnUs,
+}
+
+impl LanguagePreference {
+    pub(crate) const ALL: [Self; 3] = [Self::System, Self::ZhCn, Self::EnUs];
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preference| preference.as_str().eq_ignore_ascii_case(value.trim()))
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::ZhCn => "zh-CN",
+            Self::EnUs => "en-US",
         }
     }
 
-    pub fn toggle(self) -> Self {
+    pub(crate) fn label(self) -> Key {
         match self {
-            Self::ZhCn => Self::EnUs,
-            Self::EnUs => Self::ZhCn,
+            Self::System => Key::FollowSystem,
+            Self::ZhCn => Key::Chinese,
+            Self::EnUs => Key::English,
+        }
+    }
+
+    pub(crate) fn resolve(self) -> Language {
+        self.resolve_with(Language::from_env)
+    }
+
+    fn resolve_with(self, system: impl FnOnce() -> Language) -> Language {
+        match self {
+            Self::System => system(),
+            Self::ZhCn => Language::ZhCn,
+            Self::EnUs => Language::EnUs,
         }
     }
 }
@@ -47,6 +105,16 @@ pub enum Key {
     HideFilters,
     Filters,
     About,
+    Settings,
+    SettingsGeneral,
+    SettingsAppearance,
+    FollowSystem,
+    SettingsLanguageDescription,
+    SettingsFuzzyDescription,
+    SettingsThemeDescription,
+    ThemeSaveFailed,
+    SettingsUpdates,
+    SettingsSaveFailed,
     Developer,
     Version,
     GitHubRepository,
@@ -170,6 +238,8 @@ pub enum Key {
     Chinese,
     English,
     Theme,
+    LightMode,
+    DarkMode,
     LightTheme,
     DarkTheme,
     Encoding,
@@ -239,6 +309,26 @@ pub fn text(key: Key, lang: Language) -> &'static str {
         (Key::Filters, Language::EnUs) => "Filters",
         (Key::About, Language::ZhCn) => "关于",
         (Key::About, Language::EnUs) => "About",
+        (Key::Settings, Language::ZhCn) => "设置",
+        (Key::Settings, Language::EnUs) => "Settings",
+        (Key::SettingsGeneral, Language::ZhCn) => "通用",
+        (Key::SettingsGeneral, Language::EnUs) => "General",
+        (Key::SettingsAppearance, Language::ZhCn) => "外观",
+        (Key::SettingsAppearance, Language::EnUs) => "Appearance",
+        (Key::FollowSystem, Language::ZhCn) => "跟随系统",
+        (Key::FollowSystem, Language::EnUs) => "Follow system",
+        (Key::SettingsLanguageDescription, Language::ZhCn) => "选择界面的显示语言，切换后立即生效。",
+        (Key::SettingsLanguageDescription, Language::EnUs) => "Switch the interface language instantly.",
+        (Key::SettingsFuzzyDescription, Language::ZhCn) => "搜索关键字时也匹配相近的文本。",
+        (Key::SettingsFuzzyDescription, Language::EnUs) => "Match similar text in keyword searches.",
+        (Key::SettingsThemeDescription, Language::ZhCn) => "跟随系统切换深浅色，也可固定使用一种模式。",
+        (Key::SettingsThemeDescription, Language::EnUs) => "Follow the system or keep the app light or dark.",
+        (Key::ThemeSaveFailed, Language::ZhCn) => "无法保存主题设置，请检查程序目录是否可写。",
+        (Key::ThemeSaveFailed, Language::EnUs) => "Could not save the theme settings. Check that the app folder is writable.",
+        (Key::SettingsUpdates, Language::ZhCn) => "软件更新",
+        (Key::SettingsUpdates, Language::EnUs) => "Software Update",
+        (Key::SettingsSaveFailed, Language::ZhCn) => "无法保存语言设置，请检查程序目录是否可写。",
+        (Key::SettingsSaveFailed, Language::EnUs) => "Could not save the language setting. Check that the app folder is writable.",
         (Key::Developer, Language::ZhCn) => "开发者",
         (Key::Developer, Language::EnUs) => "Developer",
         (Key::Version, Language::ZhCn) => "版本",
@@ -501,16 +591,18 @@ pub fn text(key: Key, lang: Language) -> &'static str {
         (Key::Ready, Language::EnUs) => "Ready",
         (Key::Language, Language::ZhCn) => "语言",
         (Key::Language, Language::EnUs) => "Language",
-        (Key::Chinese, Language::ZhCn) => "简体中文",
-        (Key::Chinese, Language::EnUs) => "Chinese",
-        (Key::English, Language::ZhCn) => "英文",
-        (Key::English, Language::EnUs) => "English",
-        (Key::Theme, Language::ZhCn) => "主题",
-        (Key::Theme, Language::EnUs) => "Theme",
-        (Key::LightTheme, Language::ZhCn) => "浅色",
-        (Key::LightTheme, Language::EnUs) => "Light",
-        (Key::DarkTheme, Language::ZhCn) => "深色",
-        (Key::DarkTheme, Language::EnUs) => "Dark",
+        (Key::Chinese, _) => "简体中文",
+        (Key::English, _) => "English",
+        (Key::Theme, Language::ZhCn) => "主题模式",
+        (Key::Theme, Language::EnUs) => "Theme mode",
+        (Key::LightMode, Language::ZhCn) => "浅色",
+        (Key::LightMode, Language::EnUs) => "Light",
+        (Key::DarkMode, Language::ZhCn) => "深色",
+        (Key::DarkMode, Language::EnUs) => "Dark",
+        (Key::LightTheme, Language::ZhCn) => "浅色主题",
+        (Key::LightTheme, Language::EnUs) => "Light theme",
+        (Key::DarkTheme, Language::ZhCn) => "深色主题",
+        (Key::DarkTheme, Language::EnUs) => "Dark theme",
         (Key::Encoding, Language::ZhCn) => "编码",
         (Key::Encoding, Language::EnUs) => "Encoding",
         (Key::Close, Language::ZhCn) => "关闭",
@@ -559,5 +651,35 @@ pub fn text(key: Key, lang: Language) -> &'static str {
         (Key::CloseTabsAfter, Language::EnUs) => "Close Tabs to the Right",
         (Key::CloseAllTabs, Language::ZhCn) => "关闭所有标签页",
         (Key::CloseAllTabs, Language::EnUs) => "Close All Tabs",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i18n_uses_explicit_language_before_environment() {
+        assert_eq!(
+            LanguagePreference::EnUs.resolve_with(|| Language::ZhCn),
+            Language::EnUs
+        );
+        assert_eq!(
+            LanguagePreference::ZhCn.resolve_with(|| Language::EnUs),
+            Language::ZhCn
+        );
+        assert_eq!(
+            LanguagePreference::System.resolve_with(|| Language::EnUs),
+            Language::EnUs
+        );
+        assert_eq!(
+            Language::from_environment(Some("ZH-cn"), Some("en_US.UTF-8")),
+            Language::ZhCn
+        );
+        assert_eq!(
+            Language::from_environment(Some("fr-FR"), Some("en_US.UTF-8")),
+            Language::EnUs
+        );
+        assert_eq!(Language::from_environment(None, Some("C")), Language::ZhCn);
     }
 }

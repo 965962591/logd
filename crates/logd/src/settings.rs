@@ -2,9 +2,14 @@ use std::io;
 use std::path::PathBuf;
 
 use gpui_kit::component::dock::{DockAreaState, DockPlacement};
+use gpui_kit::component::ThemeMode;
+
+use crate::i18n::LanguagePreference;
+use crate::theme::{self, ThemePreference, ThemePreferenceMode};
 
 const FILTER_PLACEMENT_KEY: &str = "filter_placement";
 const FUZZY_SEARCH_KEY: &str = "fuzzy_search_enabled";
+const LANGUAGE_KEY: &str = "language";
 const SETTINGS_FILE: &str = "settings.conf";
 const DOCK_LAYOUT_FILE: &str = "dock-layout.json";
 const RECENT_FILES_FILE: &str = "recent-files.json";
@@ -27,6 +32,34 @@ pub fn load_fuzzy_search_enabled() -> bool {
 }
 
 pub fn save_fuzzy_search_enabled(enabled: bool) -> io::Result<()> {
+    save_setting(FUZZY_SEARCH_KEY, if enabled { "true" } else { "false" })
+}
+
+pub(crate) fn load_language_preference() -> LanguagePreference {
+    read_cache_file(SETTINGS_FILE)
+        .map(|contents| parse_language_preference(&contents))
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_language_preference(value: LanguagePreference) -> io::Result<()> {
+    save_setting(LANGUAGE_KEY, value.as_str())
+}
+
+fn parse_language_preference(contents: &str) -> LanguagePreference {
+    contents
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            if key.trim() == LANGUAGE_KEY {
+                LanguagePreference::parse(value)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn save_setting(key: &str, value: &str) -> io::Result<()> {
     let path = cache_file_path(SETTINGS_FILE).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -37,14 +70,24 @@ pub fn save_fuzzy_search_enabled(enabled: bool) -> io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let existing = read_cache_file(SETTINGS_FILE).unwrap_or_default();
-    let setting = format!("{FUZZY_SEARCH_KEY}={enabled}");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            read_cache_file(SETTINGS_FILE).unwrap_or_default()
+        }
+        Err(error) => return Err(error),
+    };
+    std::fs::write(path, upsert_setting(&existing, key, value))
+}
+
+fn upsert_setting(existing: &str, key: &str, value: &str) -> String {
+    let setting = format!("{key}={value}");
     let mut lines = Vec::new();
     let mut replaced = false;
     for line in existing.lines() {
         if line
             .split_once('=')
-            .is_some_and(|(key, _)| key.trim() == FUZZY_SEARCH_KEY)
+            .is_some_and(|(saved_key, _)| saved_key.trim() == key)
         {
             if !replaced {
                 lines.push(setting.clone());
@@ -59,7 +102,7 @@ pub fn save_fuzzy_search_enabled(enabled: bool) -> io::Result<()> {
     }
     let mut contents = lines.join("\n");
     contents.push('\n');
-    std::fs::write(path, contents)
+    contents
 }
 
 pub fn load_dock_layout() -> Option<DockAreaState> {
@@ -155,13 +198,13 @@ pub fn save_search_history(queries: &[String]) -> io::Result<()> {
     std::fs::write(path, contents)
 }
 
-pub fn load_theme_name() -> String {
+pub(crate) fn load_theme_preference(cx: &gpui::App) -> ThemePreference {
     read_cache_file(THEME_FILE)
-        .and_then(|contents| parse_theme_name(&contents))
-        .unwrap_or_else(|| crate::theme::DEFAULT_DARK_THEME.to_string())
+        .map(|contents| parse_theme_preference(&contents, |name| theme::named_theme_mode(name, cx)))
+        .unwrap_or_default()
 }
 
-pub fn save_theme_name(name: &str) -> io::Result<()> {
+pub(crate) fn save_theme_preference(preference: &ThemePreference) -> io::Result<()> {
     let path = cache_file_path(THEME_FILE).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -171,7 +214,16 @@ pub fn save_theme_name(name: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, name)
+    std::fs::write(path, format_theme_preference(preference))
+}
+
+fn format_theme_preference(preference: &ThemePreference) -> String {
+    format!(
+        "mode={}\nlight_theme={}\ndark_theme={}\n",
+        preference.mode.as_str(),
+        preference.light,
+        preference.dark
+    )
 }
 
 fn dock_layout_path() -> Option<PathBuf> {
@@ -232,16 +284,50 @@ fn parse_bool_setting(contents: &str, key: &str) -> Option<bool> {
     })
 }
 
-fn parse_theme_name(contents: &str) -> Option<String> {
-    let name = contents.trim();
-    if name.is_empty() {
-        return None;
+fn parse_theme_preference(
+    contents: &str,
+    mode_of: impl Fn(&str) -> Option<ThemeMode>,
+) -> ThemePreference {
+    let mut preference = ThemePreference::default();
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        return preference;
     }
-    match name.to_ascii_lowercase().as_str() {
-        "light" => Some(crate::theme::DEFAULT_LIGHT_THEME.to_string()),
-        "dark" => Some(crate::theme::DEFAULT_DARK_THEME.to_string()),
-        _ => Some(name.to_string()),
+
+    if !trimmed.contains('=') {
+        // Older versions stored a single theme name (or, historically, just light/dark).
+        let name = match trimmed.to_ascii_lowercase().as_str() {
+            "light" => theme::DEFAULT_LIGHT_THEME,
+            "dark" => theme::DEFAULT_DARK_THEME,
+            _ => trimmed,
+        };
+        if let Some(mode) = mode_of(name) {
+            preference.mode = ThemePreferenceMode::fixed(mode);
+            preference.set_theme(mode, name.to_owned().into());
+        } else {
+            preference.mode = ThemePreferenceMode::Dark;
+        }
+        return preference;
     }
+
+    for (key, value) in contents.lines().filter_map(|line| line.split_once('=')) {
+        let value = value.trim();
+        match key.trim() {
+            "mode" => {
+                if let Some(mode) = ThemePreferenceMode::parse(value) {
+                    preference.mode = mode;
+                }
+            }
+            "light_theme" if mode_of(value) == Some(ThemeMode::Light) => {
+                preference.light = value.to_owned().into();
+            }
+            "dark_theme" if mode_of(value) == Some(ThemeMode::Dark) => {
+                preference.dark = value.to_owned().into();
+            }
+            _ => {}
+        }
+    }
+    preference
 }
 
 fn parse_recent_files(contents: &str) -> Vec<PathBuf> {
@@ -308,7 +394,10 @@ mod tests {
     #[test]
     fn parses_saved_fuzzy_search_setting() {
         assert_eq!(
-            parse_bool_setting("filter_placement=left\nfuzzy_search_enabled=true\n", FUZZY_SEARCH_KEY),
+            parse_bool_setting(
+                "filter_placement=left\nfuzzy_search_enabled=true\n",
+                FUZZY_SEARCH_KEY
+            ),
             Some(true)
         );
         assert_eq!(
@@ -319,6 +408,40 @@ mod tests {
             parse_bool_setting("fuzzy_search_enabled=unknown\n", FUZZY_SEARCH_KEY),
             None
         );
+    }
+
+    #[test]
+    fn language_setting_preserves_existing_preferences() {
+        let old = "# settings\nfilter_placement=left\nfuzzy_search_enabled=off\nfuture_option=1\n";
+        assert_eq!(parse_language_preference(old), LanguagePreference::System);
+        assert_eq!(
+            parse_language_preference("language=invalid\n"),
+            LanguagePreference::System
+        );
+        let with_language = upsert_setting(old, LANGUAGE_KEY, LanguagePreference::EnUs.as_str());
+        assert_eq!(with_language, format!("{old}language=en-US\n"));
+        assert_eq!(
+            parse_language_preference(&with_language),
+            LanguagePreference::EnUs
+        );
+
+        let edited = upsert_setting(&with_language, FUZZY_SEARCH_KEY, "true");
+        assert_eq!(parse_language_preference(&edited), LanguagePreference::EnUs);
+        assert_eq!(parse_bool_setting(&edited, FUZZY_SEARCH_KEY), Some(true));
+        let follow = upsert_setting(&format!("{edited}language=zh-CN\n"), LANGUAGE_KEY, "system");
+        assert_eq!(
+            parse_language_preference(&follow),
+            LanguagePreference::System
+        );
+        assert_eq!(
+            follow
+                .lines()
+                .filter(|line| line.starts_with("language="))
+                .count(),
+            1
+        );
+        assert!(follow.contains("filter_placement=left\n"));
+        assert!(follow.contains("future_option=1\n"));
     }
 
     #[test]
@@ -381,14 +504,71 @@ mod tests {
         assert!(parse_search_history("not json").is_empty());
     }
 
+    fn theme_mode(name: &str) -> Option<ThemeMode> {
+        match name {
+            "Default Light" | "Ayu Light" => Some(ThemeMode::Light),
+            "Default Dark" | "Ayu Dark" => Some(ThemeMode::Dark),
+            _ => None,
+        }
+    }
+
     #[test]
-    fn parses_theme_name_and_migrates_legacy_modes() {
+    fn theme_preference_migrates_legacy_names_without_changing_appearance() {
+        use gpui::WindowAppearance::{Dark, Light};
+        for (stored, fixed_mode, theme) in [
+            ("light\n", ThemePreferenceMode::Light, "Default Light"),
+            ("DARK", ThemePreferenceMode::Dark, "Default Dark"),
+            ("Ayu Light", ThemePreferenceMode::Light, "Ayu Light"),
+            ("Ayu Dark", ThemePreferenceMode::Dark, "Ayu Dark"),
+            ("Removed Name", ThemePreferenceMode::Dark, "Default Dark"),
+        ] {
+            let preference = parse_theme_preference(stored, theme_mode);
+            assert_eq!(preference.mode, fixed_mode);
+            assert_eq!(preference.active_name(Dark), theme);
+            assert_eq!(preference.active_name(Light), theme);
+        }
         assert_eq!(
-            parse_theme_name("light\n").as_deref(),
-            Some("Default Light")
+            parse_theme_preference(" \n", theme_mode).mode,
+            ThemePreferenceMode::System
         );
-        assert_eq!(parse_theme_name("DARK").as_deref(), Some("Default Dark"));
-        assert_eq!(parse_theme_name("Ayu Dark").as_deref(), Some("Ayu Dark"));
-        assert_eq!(parse_theme_name(" \n"), None);
+    }
+
+    #[test]
+    fn theme_preference_round_trip_switches_between_separate_palettes() {
+        use gpui::WindowAppearance::{Dark, Light, VibrantDark, VibrantLight};
+        let mut preference = parse_theme_preference(
+            "mode=system\nlight_theme=Ayu Light\ndark_theme=Ayu Dark\n",
+            theme_mode,
+        );
+        for (appearance, expected) in [
+            (Light, "Ayu Light"),
+            (Dark, "Ayu Dark"),
+            (VibrantLight, "Ayu Light"),
+            (VibrantDark, "Ayu Dark"),
+        ] {
+            assert_eq!(preference.active_name(appearance), expected);
+        }
+        preference.mode = ThemePreferenceMode::Light;
+        preference.set_theme(ThemeMode::Dark, "Default Dark".into());
+        assert_eq!(preference.active_name(Dark), "Ayu Light");
+        assert_eq!(
+            parse_theme_preference(&format_theme_preference(&preference), theme_mode),
+            preference
+        );
+        preference.mode = ThemePreferenceMode::System;
+        assert_eq!(preference.active_name(Dark), "Default Dark");
+        assert_eq!(preference.active_name(Light), "Ayu Light");
+    }
+
+    #[test]
+    fn theme_preference_replaces_only_mismatched_or_missing_palettes() {
+        let preference = parse_theme_preference(
+            "mode=system\nlight_theme=Ayu Dark\ndark_theme=Ayu Dark\n",
+            theme_mode,
+        );
+        assert_eq!(preference.light.as_ref(), "Default Light");
+        assert_eq!(preference.dark.as_ref(), "Ayu Dark");
+        let preference = parse_theme_preference("mode=invalid\nlight_theme=missing\n", theme_mode);
+        assert_eq!(preference, ThemePreference::default());
     }
 }

@@ -24,7 +24,6 @@ use gpui_kit::component::dock::{
     PanelId,
 };
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
-use gpui_kit::component::link::Link;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
@@ -40,15 +39,15 @@ use logd_core::{
     TemplateHitCursor, TEMPLATE_HIT_PAGE_SIZE,
 };
 
-use crate::i18n::{text, Key, Language};
+use crate::i18n::{text, Key, Language, LanguagePreference};
 use crate::live_log::{LiveLogEvent, LiveLogService};
 use crate::log_view::{filter_keyword, AddFilterFromSelection, Loaded, LogView, MarkAdded};
-use crate::theme;
+use crate::theme::{self, ThemePreference};
 use crate::ui::dock::{
     logd_dock_area, register_logd_panels, FilterDragPreview, FilterPanel, LogPanel,
     LogTemplatesPanel, MarkPanel, RegexTablePanel, SearchResultsPanel,
 };
-use crate::ui::title_bar;
+use crate::ui::{settings_window::SettingsWindow, title_bar};
 use crate::updater::{UpdateEvent, UpdateStatus};
 
 struct Tab {
@@ -147,12 +146,9 @@ struct SearchResultFile {
 // Increment when the registered panel tree changes so stale persisted layouts
 // cannot restore panels that no longer exist.
 const DOCK_LAYOUT_VERSION: usize = 7;
-const DEVELOPER: &str = "barry chen";
-const GITHUB_REPOSITORY: &str = "https://github.com/965962591/logd";
-const CONTACT_EMAIL: &str = "barrymchen@gmail.com";
-
 struct UpdateDialog {
     app: WeakEntity<LogdApp>,
+    main_window: AnyWindowHandle,
     language: Language,
     sender: Sender<UpdateEvent>,
     receiver: Receiver<UpdateEvent>,
@@ -172,10 +168,11 @@ impl UpdateStatus {
 }
 
 impl UpdateDialog {
-    fn new(app: WeakEntity<LogdApp>, language: Language) -> Self {
+    fn new(app: WeakEntity<LogdApp>, main_window: AnyWindowHandle, language: Language) -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
         Self {
             app,
+            main_window,
             language,
             sender,
             receiver,
@@ -249,14 +246,20 @@ impl UpdateDialog {
         matches!(self.status, UpdateStatus::Restarting)
     }
 
-    fn click(update: &Entity<Self>, from_dialog: bool, window: &mut Window, cx: &mut App) {
+    fn click(update: &Entity<Self>, window: &mut Window, cx: &mut App) {
         let state = update.read(cx);
         if matches!(state.status, UpdateStatus::Ready { .. }) {
             if let Some(app) = state.app.upgrade() {
-                if from_dialog {
-                    window.close_dialog(cx);
+                let main_window = state.main_window;
+                if main_window.window_id() == window.window_handle().window_id() {
+                    app.update(cx, |app, cx| app.request_update_restart(window, cx));
+                } else {
+                    // Keep restart confirmation on the main workspace, not the auxiliary window.
+                    let _ = main_window.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        app.update(cx, |app, cx| app.request_update_restart(window, cx));
+                    });
                 }
-                app.update(cx, |app, cx| app.request_update_restart(window, cx));
             }
         } else {
             update.update(cx, |this, cx| {
@@ -306,8 +309,26 @@ impl Render for UpdateDialog {
         let update = cx.entity();
         let action = self.status.status_action().unwrap_or(Key::CheckForUpdates);
         v_flex()
+            .w_full()
             .gap_2()
-            .child(self.details())
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(self.details()))
+                    .child(
+                        Button::new("update-action")
+                            .primary()
+                            .flex_none()
+                            .label(text(action, self.language))
+                            .disabled(
+                                self.status.is_busy()
+                                    || matches!(self.status, UpdateStatus::Restarting),
+                            )
+                            .on_click(move |_, window, cx| Self::click(&update, window, cx)),
+                    ),
+            )
             .when_some(self.status.progress(), |content, value| {
                 content.child(
                     Progress::new("update-dialog-progress")
@@ -315,18 +336,6 @@ impl Render for UpdateDialog {
                         .w_full(),
                 )
             })
-            .child(
-                h_flex().child(
-                    Button::new("update-action")
-                        .primary()
-                        .label(text(action, self.language))
-                        .disabled(
-                            self.status.is_busy()
-                                || matches!(self.status, UpdateStatus::Restarting),
-                        )
-                        .on_click(move |_, window, cx| Self::click(&update, true, window, cx)),
-                ),
-            )
     }
 }
 
@@ -370,7 +379,6 @@ enum MenuCommand {
     SaveEditedCopy,
     ImportFilters,
     SetEncoding(Encoding),
-    SetTheme(SharedString),
     CopySelection,
     ToggleFuzzySearch,
     ToggleFilters,
@@ -380,7 +388,6 @@ enum MenuCommand {
     EditFilter,
     DeleteFilter,
     SaveFilters,
-    ToggleLanguage,
 }
 
 pub struct LogdApp {
@@ -443,6 +450,10 @@ pub struct LogdApp {
     last_layout_state: Option<DockAreaState>,
     save_layout_task: Option<Task<()>>,
     language: Language,
+    language_preference: LanguagePreference,
+    theme_preference: ThemePreference,
+    settings_opening: bool,
+    settings_window: Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>,
     status: Option<String>,
     update: Entity<UpdateDialog>,
     focus: FocusHandle,
@@ -452,8 +463,15 @@ pub struct LogdApp {
 }
 
 impl LogdApp {
-    pub fn new(initial: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let language = Language::from_env();
+    fn new(
+        initial: Vec<PathBuf>,
+        theme_preference: ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let language_preference = crate::settings::load_language_preference();
+        let language = language_preference.resolve();
+        gpui_kit::component::set_locale(language.component_locale());
         let search_history = crate::settings::load_search_history();
         let fuzzy_search_enabled = crate::settings::load_fuzzy_search_enabled();
         let keyword = cx.new(|cx| {
@@ -590,7 +608,7 @@ impl LogdApp {
         .detach();
 
         let app = cx.weak_entity();
-        let update = cx.new(|_| UpdateDialog::new(app.clone(), language));
+        let update = cx.new(|_| UpdateDialog::new(app.clone(), window.window_handle(), language));
         cx.observe(&update, |_, _, cx| cx.notify()).detach();
         if std::env::var_os("LOGD_NO_AUTOUPDATE").is_none() {
             update.update(cx, UpdateDialog::check);
@@ -678,6 +696,10 @@ impl LogdApp {
                 .update(cx, |app, cx| app.should_close_window(window, cx))
                 .unwrap_or(true)
         });
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.sync_theme(window.appearance(), cx);
+        })
+        .detach();
 
         let mut this = Self {
             tabs: Vec::new(),
@@ -739,6 +761,10 @@ impl LogdApp {
             last_layout_state,
             save_layout_task: None,
             language,
+            language_preference,
+            theme_preference,
+            settings_opening: false,
+            settings_window: None,
             status: None,
             update,
             focus: cx.focus_handle(),
@@ -1754,11 +1780,12 @@ impl LogdApp {
         cx.notify();
     }
 
-    fn set_fuzzy_search_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_fuzzy_search_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.fuzzy_search_enabled == enabled {
             return;
         }
         self.fuzzy_search_enabled = enabled;
+        self.notify_settings_window(cx);
         self.search_navigation = None;
         let _ = crate::settings::save_fuzzy_search_enabled(enabled);
         let search_views = self
@@ -2167,17 +2194,93 @@ impl LogdApp {
         cx.notify();
     }
 
-    fn set_theme(&mut self, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        if cx.theme().theme_name() == &name {
-            return;
-        }
+    pub(crate) fn theme_preference(&self) -> &ThemePreference {
+        &self.theme_preference
+    }
 
-        if !theme::apply_named_theme(name.as_ref(), Some(window), cx) {
-            return;
+    pub(crate) fn edit_theme_preference(
+        &mut self,
+        edit: impl FnOnce(&mut ThemePreference),
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        let mut preference = self.theme_preference.clone();
+        edit(&mut preference);
+        if preference != self.theme_preference {
+            crate::settings::save_theme_preference(&preference)?;
+            self.theme_preference = preference;
+            self.sync_theme(cx.window_appearance(), cx);
+            self.notify_settings_window(cx);
         }
-        let _ = crate::settings::save_theme_name(name.as_ref());
-        cx.refresh_windows();
+        Ok(())
+    }
+
+    fn sync_theme(&self, appearance: WindowAppearance, cx: &mut App) {
+        let theme_name = self.theme_preference.active_name(appearance);
+        if cx.theme().theme_name().as_ref() != theme_name {
+            theme::apply_named_theme(theme_name, cx);
+            cx.refresh_windows();
+        }
+    }
+
+    pub(crate) fn set_language_preference(
+        &mut self,
+        preference: LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        if self.language_preference == preference {
+            return Ok(());
+        }
+        crate::settings::save_language_preference(preference)?;
+        self.language_preference = preference;
+        let language = preference.resolve();
+        if self.language != language {
+            self.language = language;
+            gpui_kit::component::set_locale(language.component_locale());
+            self.update.update(cx, |update, cx| {
+                update.language = language;
+                cx.notify();
+            });
+            for tab in &self.tabs {
+                tab.view
+                    .update(cx, |view, cx| view.set_language(language, cx));
+            }
+            for (input, key) in [
+                (&self.keyword, Key::SearchPlaceholder),
+                (&self.filter_text, Key::FilterTextPlaceholder),
+                (
+                    &self.filter_capture_group,
+                    Key::FilterCaptureGroupPlaceholder,
+                ),
+                (
+                    &self.filter_number_ordinals,
+                    Key::FilterNumberOrdinalsPlaceholder,
+                ),
+                (&self.filter_description, Key::FilterDescriptionPlaceholder),
+                (&self.filter_group, Key::FilterGroupPlaceholder),
+                (&self.regex_table_pattern, Key::RegexTablePlaceholder),
+                (&self.regex_table_range, Key::RegexTableRangePlaceholder),
+            ] {
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(text(key, language), window, cx)
+                });
+            }
+        }
+        self.notify_settings_window(cx);
         cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn language_preference(&self) -> LanguagePreference {
+        self.language_preference
+    }
+
+    pub(crate) fn fuzzy_search_enabled(&self) -> bool {
+        self.fuzzy_search_enabled
+    }
+
+    pub(crate) fn settings_update_controls(&self) -> AnyElement {
+        self.update.clone().into_any_element()
     }
 
     fn load_tat(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -2334,6 +2437,7 @@ impl LogdApp {
         if !self.has_unsaved_filters()
             || matches!(self.update.read(cx).status, UpdateStatus::Restarting)
         {
+            self.close_settings_window(cx);
             return true;
         }
         self.prompt_save_filters_before_close(CloseAction::Close, window, cx);
@@ -2356,7 +2460,10 @@ impl LogdApp {
 
     fn finish_close(&mut self, action: CloseAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
-            CloseAction::Close => window.remove_window(),
+            CloseAction::Close => {
+                self.close_settings_window(cx);
+                window.remove_window();
+            }
             CloseAction::RestartUpdate => {
                 if self.update.update(cx, UpdateDialog::start_install) {
                     cx.quit();
@@ -2432,63 +2539,64 @@ impl LogdApp {
         });
     }
 
-    fn show_about_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let language = self.language;
-        let update = self.update.clone();
-        window.open_alert_dialog(cx, move |alert, _window, _| {
-            alert
-                .title("logd")
-                .keyboard(false)
-                .description(
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(div().w(px(100.)).child(text(Key::Version, language)))
-                                .child(env!("CARGO_PKG_VERSION")),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(div().w(px(100.)).child(text(Key::Developer, language)))
-                                .child(DEVELOPER),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .w(px(100.))
-                                        .child(text(Key::GitHubRepository, language)),
-                                )
-                                .child(
-                                    Link::new("about-github")
-                                        .href(GITHUB_REPOSITORY)
-                                        .child(GITHUB_REPOSITORY),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(div().w(px(100.)).child(text(Key::Email, language)))
-                                .child(
-                                    Link::new("about-email")
-                                        .href(format!("mailto:{CONTACT_EMAIL}"))
-                                        .child(CONTACT_EMAIL),
-                                ),
-                        )
-                        .child(div().mt_2().w_full().child(update.clone())),
-                )
-                .footer(
-                    DialogFooter::new().child(
-                        Button::new("close-about-footer")
-                            .primary()
-                            .label(text(Key::Close, language))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-                )
+    fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((handle, _)) = &self.settings_window {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.settings_window = None;
+        }
+        if self.settings_opening {
+            return;
+        }
+        self.settings_opening = true;
+        let app = cx.weak_entity();
+        let main_window = window.window_handle();
+        let options = crate::platform::settings_window_options(
+            text(Key::Settings, self.language),
+            window,
+            cx,
+        );
+        let opening = gpui_kit::open_window(options, cx, move |_, cx| {
+            cx.new(|_| SettingsWindow::new(app, main_window))
         });
+        cx.spawn(async move |this, cx| match opening.await {
+            Ok((handle, view)) => {
+                let retained = this
+                    .update(cx, |this, _| {
+                        if !std::mem::take(&mut this.settings_opening) {
+                            return false;
+                        }
+                        this.settings_window = Some((handle, view.downgrade()));
+                        true
+                    })
+                    .unwrap_or(false);
+                if !retained {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+            Err(error) => {
+                let _ = this.update(cx, |this, _| this.settings_opening = false);
+                eprintln!("Could not open settings window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn notify_settings_window(&self, cx: &mut App) {
+        if let Some((_, view)) = &self.settings_window {
+            let _ = view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn close_settings_window(&mut self, cx: &mut App) {
+        self.settings_opening = false;
+        if let Some((handle, _)) = self.settings_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
     }
 
     pub(crate) fn show_filter_panel(
@@ -3391,7 +3499,6 @@ impl LogdApp {
             }
             MenuCommand::ImportFilters => self.prompt_import_filters(window, cx),
             MenuCommand::SetEncoding(encoding) => self.set_encoding(encoding, window, cx),
-            MenuCommand::SetTheme(mode) => self.set_theme(mode, window, cx),
             MenuCommand::CopySelection => {
                 if let Some(view) = self.active_view().cloned() {
                     view.update(cx, |view, cx| view.copy_selection(cx));
@@ -3416,19 +3523,6 @@ impl LogdApp {
             MenuCommand::EditFilter => self.begin_edit_filter(window, cx),
             MenuCommand::DeleteFilter => self.delete_selected_filter(cx),
             MenuCommand::SaveFilters => self.save_tat(window, None, cx),
-            MenuCommand::ToggleLanguage => {
-                self.language = self.language.toggle();
-                let language = self.language;
-                self.update.update(cx, |update, cx| {
-                    update.language = language;
-                    cx.notify();
-                });
-                for tab in &self.tabs {
-                    tab.view
-                        .update(cx, |view, cx| view.set_language(language, cx));
-                }
-                cx.notify();
-            }
         }
     }
 
@@ -3518,18 +3612,6 @@ impl LogdApp {
         let active_encoding = self
             .active_view()
             .map(|view| view.read(cx).doc().encoding());
-        let active_theme = cx.theme().theme_name().clone();
-        let themes = theme::available_themes(cx);
-        let light_themes = themes
-            .iter()
-            .filter(|(_, mode)| *mode == gpui_kit::component::ThemeMode::Light)
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>();
-        let dark_themes = themes
-            .into_iter()
-            .filter(|(_, mode)| *mode == gpui_kit::component::ThemeMode::Dark)
-            .map(|(name, _)| name)
-            .collect::<Vec<_>>();
         let id = match command_group {
             Key::File => "menu-file",
             Key::View => "menu-view",
@@ -3660,95 +3742,20 @@ impl LogdApp {
             Key::View => self.title_menu(
                 command_group,
                 button,
-                move |menu, window, cx| {
-                    let language_app = app.clone();
-                    let copy_app = app.clone();
-                    let template_app = app.clone();
-                    let menu = menu.item(
+                move |menu, window, _| {
+                    menu.item(
                         PopupMenuItem::new(text(Key::LogTemplates, lang))
                             .checked(templates_visible)
-                            .on_click(window.listener_for(&template_app, |this, _, window, cx| {
+                            .on_click(window.listener_for(&app, |this, _, window, cx| {
                                 this.dispatch(MenuCommand::ToggleLogTemplates, window, cx)
                             })),
-                    );
-                    let menu = menu.item(
+                    )
+                    .item(
                         PopupMenuItem::new(text(Key::Copy, lang))
                             .disabled(!has_view)
-                            .on_click(window.listener_for(&copy_app, |this, _, window, cx| {
+                            .on_click(window.listener_for(&app, |this, _, window, cx| {
                                 this.dispatch(MenuCommand::CopySelection, window, cx)
                             })),
-                    );
-                    let menu = menu.submenu(
-                        text(Key::Language, lang),
-                        window,
-                        cx,
-                        move |menu, window, _| {
-                            menu.item(
-                                PopupMenuItem::new(match lang {
-                                    Language::ZhCn => text(Key::English, lang),
-                                    Language::EnUs => text(Key::Chinese, lang),
-                                })
-                                .on_click(window.listener_for(
-                                    &language_app,
-                                    |this, _, window, cx| {
-                                        this.dispatch(MenuCommand::ToggleLanguage, window, cx)
-                                    },
-                                )),
-                            )
-                        },
-                    );
-                    let theme_app = app.clone();
-                    let menu_light_themes = light_themes.clone();
-                    let menu_dark_themes = dark_themes.clone();
-                    let menu_active_theme = active_theme.clone();
-                    menu.submenu(
-                        text(Key::Theme, lang),
-                        window,
-                        cx,
-                        move |menu, window, _| {
-                            let menu = menu.scrollable(true).item(
-                                PopupMenuItem::new(text(Key::LightTheme, lang)).disabled(true),
-                            );
-                            let menu = menu_light_themes.iter().fold(menu, |menu, theme_name| {
-                                let item_app = theme_app.clone();
-                                let target = theme_name.clone();
-                                menu.item(
-                                    PopupMenuItem::new(theme_name.clone())
-                                        .checked(theme_name == &menu_active_theme)
-                                        .on_click(window.listener_for(
-                                            &item_app,
-                                            move |this, _, window, cx| {
-                                                this.dispatch(
-                                                    MenuCommand::SetTheme(target.clone()),
-                                                    window,
-                                                    cx,
-                                                )
-                                            },
-                                        )),
-                                )
-                            });
-                            let menu = menu.separator().item(
-                                PopupMenuItem::new(text(Key::DarkTheme, lang)).disabled(true),
-                            );
-                            menu_dark_themes.iter().fold(menu, |menu, theme_name| {
-                                let item_app = theme_app.clone();
-                                let target = theme_name.clone();
-                                menu.item(
-                                    PopupMenuItem::new(theme_name.clone())
-                                        .checked(theme_name == &menu_active_theme)
-                                        .on_click(window.listener_for(
-                                            &item_app,
-                                            move |this, _, window, cx| {
-                                                this.dispatch(
-                                                    MenuCommand::SetTheme(target.clone()),
-                                                    window,
-                                                    cx,
-                                                )
-                                            },
-                                        )),
-                                )
-                            })
-                        },
                     )
                 },
                 window,
@@ -3831,16 +3838,16 @@ impl LogdApp {
         }
     }
 
-    fn about_button(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn settings_button(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let app = cx.entity();
-        Button::new("menu-about")
+        Button::new("menu-settings")
             .xsmall()
             .ghost()
             .text_color(theme::palette(cx).foreground)
-            .label(text(Key::About, self.language))
+            .label(text(Key::Settings, self.language))
             .on_click(window.listener_for(&app, |this, _, window, cx| {
                 cx.stop_propagation();
-                this.show_about_dialog(window, cx);
+                this.open_settings_window(window, cx);
             }))
             .into_any_element()
     }
@@ -3869,7 +3876,7 @@ impl LogdApp {
             .child(self.menu_button(Key::View, window, cx))
             .child(self.menu_button(Key::Encoding, window, cx))
             .child(self.menu_button(Key::Filters, window, cx))
-            .child(self.about_button(window, cx))
+            .child(self.settings_button(window, cx))
             .into_any_element();
         let right = h_flex()
             .h_full()
@@ -5518,7 +5525,7 @@ impl LogdApp {
                                         || matches!(update.status, UpdateStatus::Restarting),
                                 )
                                 .on_click(move |_, window, cx| {
-                                    UpdateDialog::click(&update_entity, false, window, cx)
+                                    UpdateDialog::click(&update_entity, window, cx)
                                 }),
                         ),
                 )
@@ -6452,14 +6459,12 @@ pub fn run(initial: Vec<PathBuf>) {
         cx.set_app_identity("com.github.965962591.logd", "logd");
         gpui_kit::init(cx);
         crate::theme::register_builtin_themes(cx);
-        let selected_theme = crate::settings::load_theme_name();
-        if !crate::theme::apply_named_theme(&selected_theme, None, cx) {
-            crate::theme::apply_named_theme(crate::theme::DEFAULT_DARK_THEME, None, cx);
-        }
+        let theme_preference = crate::settings::load_theme_preference(cx);
+        theme::apply_named_theme(theme_preference.active_name(cx.window_appearance()), cx);
         let initial = initial.clone();
         let options = crate::platform::window_options(cx);
         gpui_kit::open_window(options, cx, move |window, cx| {
-            let view = cx.new(|cx| LogdApp::new(initial, window, cx));
+            let view = cx.new(|cx| LogdApp::new(initial, theme_preference, window, cx));
             // Keep the release executable's first client area identical to dev builds.
             // Some Windows packaging/runtime combinations adjust the requested bounds
             // while creating the native window; resize after the platform window exists.

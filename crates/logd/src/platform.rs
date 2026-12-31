@@ -34,6 +34,27 @@ pub fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
+pub(crate) fn settings_window_options(
+    title: &str,
+    owner: &gpui::Window,
+    cx: &App,
+) -> WindowOptions {
+    WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.to_owned().into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_bounds: Some(gpui::WindowBounds::centered(
+            owner.display(cx).map(|display| display.id()),
+            size(px(790.), px(550.)),
+            cx,
+        )),
+        window_min_size: Some(size(px(560.), px(380.))),
+        ..window_options(cx)
+    }
+}
+
 pub fn primary_modifier(modifiers: &gpui::Modifiers) -> bool {
     if cfg!(target_os = "macos") {
         modifiers.platform

@@ -1,11 +1,79 @@
 //! Shared layout values and colors derived from the active gpui-kit theme.
 
-use gpui::{rgb, App, Hsla, Rgba, SharedString, Window};
+use gpui::{rgb, App, Hsla, Rgba, SharedString, WindowAppearance};
 use gpui_kit::component::{ActiveTheme as _, ThemeMode, ThemeRegistry};
 
 const DARK_SURFACE_RGB: u32 = 0x171717;
 pub const DEFAULT_LIGHT_THEME: &str = "Default Light";
 pub const DEFAULT_DARK_THEME: &str = "Default Dark";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ThemePreferenceMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreferenceMode {
+    pub(crate) const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == value)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub(crate) fn fixed(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self::Light,
+            ThemeMode::Dark => Self::Dark,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ThemePreference {
+    pub(crate) mode: ThemePreferenceMode,
+    pub(crate) light: SharedString,
+    pub(crate) dark: SharedString,
+}
+
+impl Default for ThemePreference {
+    fn default() -> Self {
+        Self {
+            mode: ThemePreferenceMode::System,
+            light: DEFAULT_LIGHT_THEME.into(),
+            dark: DEFAULT_DARK_THEME.into(),
+        }
+    }
+}
+
+impl ThemePreference {
+    pub(crate) fn active_name(&self, appearance: WindowAppearance) -> &str {
+        match self.mode {
+            ThemePreferenceMode::Light => &self.light,
+            ThemePreferenceMode::Dark => &self.dark,
+            ThemePreferenceMode::System => match ThemeMode::from(appearance) {
+                ThemeMode::Light => &self.light,
+                ThemeMode::Dark => &self.dark,
+            },
+        }
+    }
+
+    pub(crate) fn set_theme(&mut self, mode: ThemeMode, name: SharedString) {
+        match mode {
+            ThemeMode::Light => self.light = name,
+            ThemeMode::Dark => self.dark = name,
+        }
+    }
+}
 
 const BUILTIN_THEME_SETS: &[&str] = &[
     include_str!("../themes/adventure.json"),
@@ -96,15 +164,21 @@ pub fn available_themes(cx: &App) -> Vec<(SharedString, ThemeMode)> {
         .collect()
 }
 
-pub fn apply_named_theme(name: &str, window: Option<&mut Window>, cx: &mut App) -> bool {
+pub(crate) fn named_theme_mode(name: &str, cx: &App) -> Option<ThemeMode> {
+    ThemeRegistry::global(cx)
+        .themes()
+        .get(name)
+        .map(|config| config.mode)
+}
+
+pub fn apply_named_theme(name: &str, cx: &mut App) {
     let Some(config) = ThemeRegistry::global(cx).themes().get(name).cloned() else {
-        return false;
+        return;
     };
     let mode = config.mode;
     gpui_kit::component::Theme::global_mut(cx).apply_config(&config);
-    gpui_kit::component::Theme::change(mode, window, cx);
+    gpui_kit::component::Theme::change(mode, None, cx);
     apply_dark_surface(cx);
-    true
 }
 
 pub fn palette(cx: &App) -> Palette {
