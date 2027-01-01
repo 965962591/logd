@@ -247,6 +247,26 @@ pub enum Key {
     NoMarkedLines,
     RegexTablePlaceholder,
     RegexTableRangePlaceholder,
+    RegexViewTable,
+    RegexViewChart,
+    RegexRangeInvalid,
+    RegexTableWaitingForIndex,
+    RegexTableParsing,
+    RegexTablePrompt,
+    RegexTableNoMatches,
+    RegexChartNeedsRegex,
+    RegexChartNeedsValue,
+    RegexChartLine,
+    RegexChartBar,
+    RegexChartAuto,
+    RegexChartSourceLine,
+    RegexChartLineAt,
+    RegexChartKeyFilter,
+    RegexChartPreparing,
+    RegexChartEmpty,
+    RegexChartDrawn,
+    RegexChartSkipped,
+    RegexChartTooManyBars,
     SearchResultsPrompt,
     NoSearchResults,
     SearchInProgress,
@@ -630,6 +650,46 @@ pub fn text(key: Key, lang: Language) -> &'static str {
         (Key::RegexTableRangePlaceholder, Language::EnUs) => {
             "Line range, e.g. 1-100 (all lines when empty)"
         }
+        (Key::RegexViewTable, Language::ZhCn) => "表格",
+        (Key::RegexViewTable, Language::EnUs) => "Table",
+        (Key::RegexViewChart, Language::ZhCn) => "图表",
+        (Key::RegexViewChart, Language::EnUs) => "Chart",
+        (Key::RegexRangeInvalid, Language::ZhCn) => "行号范围无效。请输入 1-100 这样的范围，起始行须在文件内；留空表示全部。",
+        (Key::RegexRangeInvalid, Language::EnUs) => "Invalid line range. Use a range like 1-100 with the first line inside the file, or leave it blank for all lines.",
+        (Key::RegexTableWaitingForIndex, Language::ZhCn) => "正在建立完整行索引…",
+        (Key::RegexTableWaitingForIndex, Language::EnUs) => "Building the full line index…",
+        (Key::RegexTableParsing, Language::ZhCn) => "正在提取表格…",
+        (Key::RegexTableParsing, Language::EnUs) => "Extracting table…",
+        (Key::RegexTablePrompt, Language::ZhCn) => "请输入正则，或打开 JSON / NDJSON 自动提取列。",
+        (Key::RegexTablePrompt, Language::EnUs) => "Enter a regex, or open JSON / NDJSON to infer columns.",
+        (Key::RegexTableNoMatches, Language::ZhCn) => "当前范围内没有匹配记录。",
+        (Key::RegexTableNoMatches, Language::EnUs) => "No matching records in the current range.",
+        (Key::RegexChartNeedsRegex, Language::ZhCn) => "绘图需要有原始行号的正则匹配结果。请输入正则提取列。",
+        (Key::RegexChartNeedsRegex, Language::EnUs) => "Charts need regex matches with original line numbers. Enter a regex to extract columns.",
+        (Key::RegexChartNeedsValue, Language::ZhCn) => "没有可选的值列。请用正则捕获数值列。",
+        (Key::RegexChartNeedsValue, Language::EnUs) => "No value column to select. Capture a numeric column with your regex.",
+        (Key::RegexChartLine, Language::ZhCn) => "折线图",
+        (Key::RegexChartLine, Language::EnUs) => "Line chart",
+        (Key::RegexChartBar, Language::ZhCn) => "柱状图",
+        (Key::RegexChartBar, Language::EnUs) => "Bar chart",
+        (Key::RegexChartAuto, Language::ZhCn) => "自动",
+        (Key::RegexChartAuto, Language::EnUs) => "Auto",
+        (Key::RegexChartSourceLine, Language::ZhCn) => "原始行号",
+        (Key::RegexChartSourceLine, Language::EnUs) => "Source line",
+        (Key::RegexChartLineAt, Language::ZhCn) => "原始第 {line} 行",
+        (Key::RegexChartLineAt, Language::EnUs) => "Source line {line}",
+        (Key::RegexChartKeyFilter, Language::ZhCn) => "Key（留空用首个有效 Key）",
+        (Key::RegexChartKeyFilter, Language::EnUs) => "Key (blank: first valid key)",
+        (Key::RegexChartPreparing, Language::ZhCn) => "正在准备图表…",
+        (Key::RegexChartPreparing, Language::EnUs) => "Preparing chart…",
+        (Key::RegexChartEmpty, Language::ZhCn) => "当前选列或 Key 没有可绘制的有效数值。",
+        (Key::RegexChartEmpty, Language::EnUs) => "No valid numeric values for the selected columns or key.",
+        (Key::RegexChartDrawn, Language::ZhCn) => "已绘制 {drawn} / {total} 个有效点",
+        (Key::RegexChartDrawn, Language::EnUs) => "Showing {drawn} / {total} valid points",
+        (Key::RegexChartSkipped, Language::ZhCn) => "已跳过 {count} 条无效记录",
+        (Key::RegexChartSkipped, Language::EnUs) => "Skipped {count} invalid records",
+        (Key::RegexChartTooManyBars, Language::ZhCn) => "共 {total} 根柱，超出 {limit} 根上限。请缩小行号范围。",
+        (Key::RegexChartTooManyBars, Language::EnUs) => "{total} bars exceed the limit of {limit}. Narrow the line range.",
         (Key::SearchResultsPrompt, Language::ZhCn) => "在标题栏输入关键字并按回车搜索",
         (Key::SearchResultsPrompt, Language::EnUs) => {
             "Enter keywords in the title bar and press Enter"
@@ -714,6 +774,43 @@ pub fn text(key: Key, lang: Language) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn i18n_regex_chart_messages_match_both_locales() {
+        for (lang, resource) in [
+            (Language::ZhCn, include_str!("../locales/zh-CN.toml")),
+            (Language::EnUs, include_str!("../locales/en-US.toml")),
+        ] {
+            for (key, id) in [
+                (Key::RegexViewTable, "regex_view_table"),
+                (Key::RegexViewChart, "regex_view_chart"),
+                (Key::RegexRangeInvalid, "regex_range_invalid"),
+                (
+                    Key::RegexTableWaitingForIndex,
+                    "regex_table_waiting_for_index",
+                ),
+                (Key::RegexTableParsing, "regex_table_parsing"),
+                (Key::RegexTablePrompt, "regex_table_prompt"),
+                (Key::RegexTableNoMatches, "regex_table_no_matches"),
+                (Key::RegexChartNeedsRegex, "regex_chart_needs_regex"),
+                (Key::RegexChartNeedsValue, "regex_chart_needs_value"),
+                (Key::RegexChartLine, "regex_chart_line"),
+                (Key::RegexChartBar, "regex_chart_bar"),
+                (Key::RegexChartAuto, "regex_chart_auto"),
+                (Key::RegexChartSourceLine, "regex_chart_source_line"),
+                (Key::RegexChartLineAt, "regex_chart_line_at"),
+                (Key::RegexChartKeyFilter, "regex_chart_key_filter"),
+                (Key::RegexChartPreparing, "regex_chart_preparing"),
+                (Key::RegexChartEmpty, "regex_chart_empty"),
+                (Key::RegexChartDrawn, "regex_chart_drawn"),
+                (Key::RegexChartSkipped, "regex_chart_skipped"),
+                (Key::RegexChartTooManyBars, "regex_chart_too_many_bars"),
+            ] {
+                let entry = format!("{id} = {:?}", text(key, lang));
+                assert!(resource.lines().any(|line| line == entry), "{entry}");
+            }
+        }
+    }
 
     #[test]
     fn i18n_filter_group_rename_messages_match_both_locales() {

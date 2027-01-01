@@ -17,6 +17,7 @@ mod i18n;
 mod live_log;
 mod log_view;
 mod platform;
+mod regex_chart;
 mod regex_table;
 mod settings;
 mod shortcuts;

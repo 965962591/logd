@@ -445,7 +445,6 @@ pub struct LogdApp {
     template_generation: u64,
     regex_table_pattern: Entity<InputState>,
     regex_table_range: Entity<InputState>,
-    regex_table_refresh_task: Option<Task<()>>,
     last_layout_state: Option<DockAreaState>,
     save_layout_task: Option<Task<()>>,
     language: Language,
@@ -589,9 +588,9 @@ impl LogdApp {
         cx.subscribe_in(
             &regex_table_pattern,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
+            |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.schedule_regex_table_refresh(window, cx);
+                    this.refresh_regex_table(cx);
                 }
             },
         )
@@ -599,9 +598,9 @@ impl LogdApp {
         cx.subscribe_in(
             &regex_table_range,
             window,
-            |this, _, ev: &InputEvent, window, cx| {
+            |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.schedule_regex_table_refresh(window, cx);
+                    this.refresh_regex_table(cx);
                 }
             },
         )
@@ -759,7 +758,6 @@ impl LogdApp {
             template_generation: 0,
             regex_table_pattern,
             regex_table_range,
-            regex_table_refresh_task: None,
             last_layout_state,
             save_layout_task: None,
             language,
@@ -980,31 +978,39 @@ impl LogdApp {
         }));
     }
 
-    fn schedule_regex_table_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.regex_table_refresh_task = Some(cx.spawn_in(window, async move |this, window| {
-            window
-                .background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
-            _ = this.update_in(window, |this, _, cx| {
-                let pattern = this.regex_table_pattern.read(cx).value().to_string();
-                let range = this.regex_table_range.read(cx).value().to_string();
-                let Some(view) = this.active_view() else {
-                    this.regex_table_panel
-                        .update(cx, |panel, cx| panel.clear_extraction(cx));
-                    return;
-                };
-                let (source, index, encoding) = {
-                    let view = view.read(cx);
-                    let doc = view.doc();
-                    (doc.source().clone(), doc.index().clone(), doc.encoding())
-                };
-                this.regex_table_panel.update(cx, |panel, cx| {
-                    panel.extract_source(source, index, encoding, pattern, range, cx)
-                });
-                cx.notify();
-            });
-        }));
+    fn refresh_regex_table(&mut self, cx: &mut Context<Self>) {
+        if !self.regex_table_panel.read(cx).visible() {
+            return;
+        }
+        let Some(view) = self.active_view() else {
+            self.regex_table_panel
+                .update(cx, RegexTablePanel::clear_extraction);
+            return;
+        };
+        let pattern = self.regex_table_pattern.read(cx).value().to_string();
+        let range = self.regex_table_range.read(cx).value().to_string();
+        let doc = view.read(cx).doc();
+        let (source, index, encoding) = (doc.source().clone(), doc.index().clone(), doc.encoding());
+        self.regex_table_panel.update(cx, |panel, cx| {
+            panel.extract_source(source, index, encoding, pattern, range, cx)
+        });
+        cx.notify();
+    }
+
+    fn regex_source_changed(&mut self, cx: &mut Context<Self>) {
+        let panel = self.regex_table_panel.read(cx);
+        if !panel.visible()
+            || (!panel.has_input() && self.regex_table_pattern.read(cx).value().trim().is_empty())
+        {
+            return;
+        }
+        if self
+            .active_view()
+            .is_some_and(|view| panel.has_current_source(view.read(cx).doc()))
+        {
+            return;
+        }
+        self.refresh_regex_table(cx);
     }
 
     pub fn language(&self) -> Language {
@@ -1161,6 +1167,7 @@ impl LogdApp {
                     template_filtered: false,
                 });
                 self.active = tab_index;
+                self.regex_source_changed(cx);
                 self.notify_log_templates(cx);
                 self.tab_scroll.scroll_to_item(tab_index);
                 self.apply_filters_to_view(tab_index, &view, cx);
@@ -1404,6 +1411,9 @@ impl LogdApp {
             if this.show_filter_match_position && this.active_view() == Some(&view) {
                 view.update(cx, LogView::prepare_filter_match_position);
             }
+            if this.active_view() == Some(&view) {
+                this.regex_source_changed(cx);
+            }
             this.search_results_panel.update(cx, |_, cx| cx.notify());
             this.notify_marks(cx);
             cx.notify();
@@ -1513,6 +1523,9 @@ impl LogdApp {
                 self.apply_filters_to_view(index, &view, cx);
                 self.apply_search_to_view(&view, cx);
                 self.tabs[index].view = view;
+                if self.active == index {
+                    self.regex_source_changed(cx);
+                }
                 self.tabs[index].templates = None;
                 self.notify_log_templates(cx);
                 self.tabs[index].field_catalog = Arc::new(FieldCatalog::default());
@@ -1546,6 +1559,7 @@ impl LogdApp {
             }
         }
         self.active = index;
+        self.regex_source_changed(cx);
         self.notify_log_templates(cx);
         self.tab_scroll.scroll_to_item(index);
         let view = self.tabs[index].view.clone();
@@ -1589,6 +1603,9 @@ impl LogdApp {
             let view = self.tabs[self.active].view.clone();
             self.apply_filters_to_view(self.active, &view, cx);
         }
+        if removed_active {
+            self.regex_source_changed(cx);
+        }
         if !self.tabs.is_empty() {
             self.tab_scroll.scroll_to_item(self.active);
         }
@@ -1618,6 +1635,7 @@ impl LogdApp {
     fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
         self.tabs.clear();
         self.active = 0;
+        self.regex_source_changed(cx);
         self.notify_marks(cx);
         self.notify_log_templates(cx);
         self.notify_search_results(cx);
@@ -1628,6 +1646,7 @@ impl LogdApp {
         self.notify_marks(cx);
         if self.tabs.is_empty() {
             self.active = 0;
+            self.regex_source_changed(cx);
             self.notify_search_results(cx);
             cx.notify();
             return;
@@ -1646,6 +1665,7 @@ impl LogdApp {
         if changed {
             let view = self.tabs[self.active].view.clone();
             self.apply_filters_to_view(self.active, &view, cx);
+            self.regex_source_changed(cx);
         }
         self.notify_search_results(cx);
         cx.notify();
@@ -2245,6 +2265,7 @@ impl LogdApp {
         });
         self.tabs[self.active].field_catalog = Arc::new(FieldCatalog::default());
         self.build_field_catalog(path, source, encoding, window, cx);
+        self.regex_source_changed(cx);
         cx.notify();
     }
 
@@ -2894,7 +2915,7 @@ impl LogdApp {
         self.regex_table_panel
             .update(cx, |panel, cx| panel.set_visible(show, cx));
         if show {
-            self.schedule_regex_table_refresh(window, cx);
+            self.refresh_regex_table(cx);
         }
         self.normalize_hidden_dock_panels(window, cx);
         let dock_area = self.dock_area.clone();
@@ -2909,6 +2930,7 @@ impl LogdApp {
             .update(cx, |panel, cx| panel.add_page(current, window, cx));
         self.regex_table_pattern
             .update(cx, |input, cx| input.set_value(next, window, cx));
+        self.refresh_regex_table(cx);
     }
 
     pub(crate) fn show_log_templates(
@@ -3501,6 +3523,7 @@ impl LogdApp {
         });
         self.regex_table_pattern
             .update(cx, |input, cx| input.set_value(next, window, cx));
+        self.refresh_regex_table(cx);
     }
 
     pub(crate) fn export_regex_table_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4573,7 +4596,7 @@ impl LogdApp {
         cx: &mut Context<RegexTablePanel>,
     ) -> AnyElement {
         let palette = theme::palette(cx);
-        let (pattern, input, range_input, table, table_key) = {
+        let (pattern, input, range_input, table, table_key, language) = {
             let state = app.read(cx);
             let pattern = state.regex_table_pattern.read(cx).value().to_string();
             let table = panel.current_table(&pattern);
@@ -4584,6 +4607,7 @@ impl LogdApp {
                 state.regex_table_range.clone(),
                 table,
                 table_key,
+                state.language,
             )
         };
         let tabs = panel.page_tabs();
@@ -4596,10 +4620,9 @@ impl LogdApp {
         let tab_bar = TabBar::new("regex-table-pages")
             .small()
             .selected_index(active_page)
-            .children(
-                tabs.iter()
-                    .map(|(id, _)| UiTab::new().label(format!("Table {id}"))),
-            )
+            .children(tabs.iter().map(|(id, _)| {
+                UiTab::new().label(format!("{} {id}", text(Key::RegexViewTable, language)))
+            }))
             .on_click(move |index, window, cx| {
                 let current = tab_app
                     .read(cx)
@@ -4615,13 +4638,15 @@ impl LogdApp {
                     tab_app.update(cx, |app, cx| {
                         app.regex_table_pattern
                             .update(cx, |input, cx| input.set_value(next, window, cx));
+                        app.refresh_regex_table(cx);
                     });
                 }
             });
         let toolbar = h_flex()
             .w_full()
             .items_center()
-            .child(div().flex_1().min_w_0().child(tab_bar));
+            .child(div().flex_1().min_w_0().child(tab_bar))
+            .child(panel.chart_switch(language, cx));
         let content = v_flex()
             .size_full()
             .bg(palette.background)
@@ -4632,6 +4657,16 @@ impl LogdApp {
             .child(toolbar)
             .child(Input::new(&input).small())
             .child(Input::new(&range_input).small());
+        if let Some(message) = panel.input_message() {
+            let color = if message == Key::RegexRangeInvalid {
+                cx.theme().danger
+            } else {
+                palette.muted.into()
+            };
+            return content
+                .child(div().text_color(color).child(text(message, language)))
+                .into_any_element();
+        }
         if let Some(error) = table.error.clone() {
             return content
                 .child(div().text_color(palette.search_foreground).child(error))
@@ -4639,15 +4674,38 @@ impl LogdApp {
         }
         if table.columns.is_empty() || table.matched == 0 {
             let message = if panel.is_running(&pattern) {
-                "Parsing..."
+                Key::RegexTableParsing
             } else if pattern.trim().is_empty() {
-                "Enter a regex, or open JSON/NDJSON to infer columns"
+                if panel.chart_open() {
+                    Key::RegexChartNeedsRegex
+                } else {
+                    Key::RegexTablePrompt
+                }
             } else {
-                "No matches"
+                Key::RegexTableNoMatches
             };
             return content
-                .child(div().text_color(palette.muted).child(message))
+                .child(
+                    div()
+                        .text_color(palette.muted)
+                        .child(text(message, language)),
+                )
                 .into_any_element();
+        }
+        if panel.chart_open() {
+            return if table.source_lines.is_empty() {
+                content
+                    .child(
+                        div()
+                            .text_color(palette.muted)
+                            .child(text(Key::RegexChartNeedsRegex, language)),
+                    )
+                    .into_any_element()
+            } else {
+                content
+                    .child(panel.render_chart(language, cx))
+                    .into_any_element()
+            };
         }
         panel.sync_virtual_table(table_key, &table, window, cx);
         content

@@ -396,11 +396,20 @@ pub fn extract_source(
 }
 
 /// Parse a 1-based inclusive line range such as `1-100`.
-pub fn parse_line_range(value: &str, total_lines: u64) -> Option<Range<u64>> {
-    let (start, end) = value.trim().split_once('-')?;
-    let start = start.trim().parse::<u64>().ok()?.saturating_sub(1);
-    let end = end.trim().parse::<u64>().ok()?.min(total_lines);
-    (start < end).then(|| start.min(total_lines)..end)
+pub fn parse_line_range(value: &str, total_lines: u64) -> Result<Option<Range<u64>>, ()> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let (start, end) = value.split_once('-').ok_or(())?;
+    let start = start
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| ())?
+        .checked_sub(1)
+        .ok_or(())?;
+    let end = end.trim().parse::<u64>().map_err(|_| ())?.min(total_lines);
+    (start < end).then_some(Some(start..end)).ok_or(())
 }
 
 fn json_record(value: Value) -> Option<BTreeMap<String, String>> {
@@ -430,19 +439,20 @@ mod tests {
 
     #[test]
     fn parses_one_based_inclusive_line_ranges() {
-        assert_eq!(parse_line_range("1-100", 1_000), Some(0..100));
-        assert_eq!(parse_line_range("999-2000", 1_000), Some(998..1_000));
+        assert_eq!(parse_line_range("1-100", 1_000), Ok(Some(0..100)));
+        assert_eq!(parse_line_range("999-2000", 1_000), Ok(Some(998..1_000)));
         assert_eq!(
             parse_line_range("10000-15000", 200_000),
-            Some(9_999..15_000)
+            Ok(Some(9_999..15_000))
         );
     }
 
     #[test]
     fn rejects_invalid_line_ranges() {
-        assert_eq!(parse_line_range("", 100), None);
-        assert_eq!(parse_line_range("20-10", 100), None);
-        assert_eq!(parse_line_range("from-to", 100), None);
+        assert_eq!(parse_line_range("  ", 100), Ok(None));
+        for input in ["20-10", "from-to", "0-1", "1-0", "101-200", "1-2-3"] {
+            assert_eq!(parse_line_range(input, 100), Err(()), "{input}");
+        }
     }
 
     #[test]

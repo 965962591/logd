@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use gpui::prelude::FluentBuilder as _;
@@ -37,6 +37,9 @@ mod log_templates;
 pub use log_templates::LogTemplatesPanel;
 #[path = "dock_proportions.rs"]
 mod proportions;
+#[path = "regex_chart.rs"]
+mod regex_chart_view;
+use regex_chart_view::RegexChartView;
 
 pub const WORKSPACE_PANEL: &str = "logd.workspace";
 pub const FILTER_PANEL: &str = "logd.filters";
@@ -1307,12 +1310,69 @@ struct RegexTablePage {
     header_inputs: HashMap<String, Entity<InputState>>,
     table: RecordTable,
     table_pattern: String,
+    input: Option<RegexInput>,
+    input_message: Option<Key>,
     running: bool,
     progress: Option<Arc<logd_core::Progress>>,
     generation: u64,
     table_revision: u64,
     rendered_table_key: String,
     table_state: Entity<TableState<RegexTableDelegate>>,
+    chart: RegexChartView,
+}
+
+struct RegexInput {
+    source: Weak<logd_core::FileSource>,
+    index: Weak<logd_core::LineIndex>,
+    encoding: logd_core::Encoding,
+    range: String,
+}
+
+impl RegexInput {
+    fn matches_source(&self, doc: &logd_core::Document, uses_regex: bool) -> bool {
+        self.matches(doc.source(), doc.index(), doc.encoding(), uses_regex)
+    }
+
+    fn matches(
+        &self,
+        source: &Arc<logd_core::FileSource>,
+        index: &Arc<logd_core::LineIndex>,
+        encoding: logd_core::Encoding,
+        uses_regex: bool,
+    ) -> bool {
+        self.source.as_ptr() == Arc::as_ptr(source)
+            && (!uses_regex || self.index.as_ptr() == Arc::as_ptr(index))
+            && self.encoding == encoding
+    }
+}
+
+impl RegexTablePage {
+    fn invalidate_extraction(&mut self, cx: &mut Context<RegexTablePanel>) {
+        if let Some(progress) = self.progress.take() {
+            progress.cancel();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.table_revision = self.table_revision.wrapping_add(1);
+        self.table = RecordTable::default();
+        self.table_state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            delegate.rows = Arc::default();
+            delegate.columns.clear();
+            delegate.headers.clear();
+            state.refresh(cx);
+        });
+        self.running = false;
+        self.input_message = None;
+        self.chart.invalidate();
+    }
+}
+
+impl Drop for RegexTablePage {
+    fn drop(&mut self) {
+        if let Some(progress) = &self.progress {
+            progress.cancel();
+        }
+    }
 }
 
 pub(crate) struct RegexTableDelegate {
@@ -1474,18 +1534,44 @@ impl RegexTablePanel {
         range: String,
         cx: &mut Context<Self>,
     ) {
+        let uses_regex = !pattern.trim().is_empty();
         let page = self.active_mut();
-        if let Some(progress) = page.progress.take() {
-            progress.cancel();
+        if page.table_pattern == pattern
+            && page.input.as_ref().is_some_and(|input| {
+                input.matches(&source, &index, encoding, uses_regex) && input.range == range
+            })
+        {
+            self.refresh_chart(cx);
+            return;
         }
+        page.invalidate_extraction(cx);
         page.pattern = pattern.clone();
-        page.generation = page.generation.wrapping_add(1);
         let generation = page.generation;
         let page_id = page.id;
         page.table_pattern = pattern.clone();
-        page.table = RecordTable::default();
+        let total_lines = if !uses_regex || !index.complete {
+            u64::MAX
+        } else {
+            index.total_lines
+        };
+        let line_range = parse_line_range(&range, total_lines);
+        page.input = Some(RegexInput {
+            source: Arc::downgrade(&source),
+            index: Arc::downgrade(&index),
+            encoding,
+            range,
+        });
+        let Ok(line_range) = line_range else {
+            page.input_message = Some(Key::RegexRangeInvalid);
+            cx.notify();
+            return;
+        };
+        if uses_regex && !index.complete {
+            page.input_message = Some(Key::RegexTableWaitingForIndex);
+            cx.notify();
+            return;
+        }
         page.running = true;
-        let line_range = parse_line_range(&range, index.total_lines);
         let progress_total = line_range
             .as_ref()
             .map(|range| range.end.saturating_sub(range.start))
@@ -1523,6 +1609,10 @@ impl RegexTablePanel {
         })
         .detach();
         cx.spawn(async move |_, cx| {
+            executor.timer(std::time::Duration::from_millis(300)).await;
+            if progress.is_cancelled() {
+                return;
+            }
             let table = executor
                 .spawn(async move {
                     extract_source(
@@ -1545,7 +1635,11 @@ impl RegexTablePanel {
                 }
                 page.table = table;
                 page.running = false;
+                page.progress = None;
                 page.table_revision = page.table_revision.wrapping_add(1);
+                if panel.active().id == page_id {
+                    panel.refresh_chart(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -1558,15 +1652,26 @@ impl RegexTablePanel {
 
     pub(crate) fn clear_extraction(&mut self, cx: &mut Context<Self>) {
         let page = self.active_mut();
-        if let Some(progress) = page.progress.take() {
-            progress.cancel();
+        if page.input.take().is_none() {
+            return;
         }
-        page.pattern.clear();
-        page.generation = page.generation.wrapping_add(1);
-        page.table_pattern.clear();
-        page.table = RecordTable::default();
-        page.running = false;
+        page.invalidate_extraction(cx);
         cx.notify();
+    }
+
+    pub(crate) fn input_message(&self) -> Option<Key> {
+        self.active().input_message
+    }
+
+    pub(crate) fn has_input(&self) -> bool {
+        self.active().input.is_some()
+    }
+
+    pub(crate) fn has_current_source(&self, doc: &logd_core::Document) -> bool {
+        let page = self.active();
+        page.input
+            .as_ref()
+            .is_some_and(|input| input.matches_source(doc, !page.table_pattern.trim().is_empty()))
     }
 
     pub(crate) fn table_key(&self, pattern: &str) -> String {
@@ -1760,12 +1865,15 @@ fn new_regex_page(
         header_inputs: HashMap::new(),
         table: RecordTable::default(),
         table_pattern: String::new(),
+        input: None,
+        input_message: None,
         running: false,
         progress: None,
         generation: 0,
         table_revision: 0,
         rendered_table_key: String::new(),
         table_state,
+        chart: RegexChartView::new(id, window, cx),
     }
 }
 
