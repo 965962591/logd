@@ -15,6 +15,7 @@ use gpui_kit::component::{
 
 use crate::app::{LogdApp, ShortcutEditError};
 use crate::i18n::{text, Key, Language, LanguagePreference};
+use crate::settings::InterfaceTextScale;
 use crate::shortcuts::{Binding, Command};
 use crate::theme::{self, ThemePreference, ThemePreferenceMode};
 use crate::ui::title_bar;
@@ -28,6 +29,7 @@ pub(crate) struct SettingsWindow {
     main_window: AnyWindowHandle,
     title_language: Option<Language>,
     language_save_failed: bool,
+    text_scale_save_failed: bool,
     theme_save_failed: bool,
     shortcut_focus: FocusHandle,
     recording: Option<Command>,
@@ -67,6 +69,7 @@ impl SettingsWindow {
             main_window,
             title_language: None,
             language_save_failed: false,
+            text_scale_save_failed: false,
             theme_save_failed: false,
             shortcut_focus,
             recording: None,
@@ -78,9 +81,12 @@ impl SettingsWindow {
         let owner = self.main_window;
         let preference = app.language_preference();
         let fuzzy_enabled = app.fuzzy_search_enabled();
+        let text_scale = app.interface_text_scale();
         let language_app = self.app.clone();
         let fuzzy_app = self.app.clone();
+        let scale_app = self.app.clone();
         let view = cx.weak_entity();
+        let scale_view = view.clone();
         let language_options = LanguagePreference::ALL
             .into_iter()
             .map(|option| {
@@ -89,6 +95,10 @@ impl SettingsWindow {
                     text(option.label(), language).into(),
                 )
             })
+            .collect();
+        let scale_options = InterfaceTextScale::ALL
+            .into_iter()
+            .map(|scale| (scale.as_str().into(), format!("{}%", scale.as_str()).into()))
             .collect();
 
         let options = SettingGroup::new()
@@ -124,6 +134,30 @@ impl SettingsWindow {
             )
             .item(
                 SettingItem::new(
+                    text(Key::SettingsInterfaceTextScale, language),
+                    SettingField::dropdown(
+                        scale_options,
+                        move |_| text_scale.as_str().into(),
+                        move |value, cx| {
+                            let (Some(scale), Some(app)) =
+                                (InterfaceTextScale::parse(&value), scale_app.upgrade())
+                            else {
+                                return;
+                            };
+                            let failed = app.update(cx, |app, cx| {
+                                app.set_interface_text_scale(scale, cx).is_err()
+                            });
+                            let _ = scale_view.update(cx, |view, cx| {
+                                view.text_scale_save_failed = failed;
+                                cx.notify();
+                            });
+                        },
+                    ),
+                )
+                .description(text(Key::SettingsInterfaceTextScaleDescription, language)),
+            )
+            .item(
+                SettingItem::new(
                     text(Key::FuzzySearch, language),
                     SettingField::switch(
                         move |_| fuzzy_enabled,
@@ -136,20 +170,27 @@ impl SettingsWindow {
                 .description(text(Key::SettingsFuzzyDescription, language)),
             );
 
-        let page = SettingPage::new(text(Key::SettingsGeneral, language))
-            .icon(IconName::Settings)
+        let mut page = SettingPage::new(text(Key::SettingsGeneral, language))
+            .icon(Icon::new(IconName::Settings).with_size(px(14.)))
             .group(options);
-        if self.language_save_failed {
-            page.group(
-                SettingGroup::new().item(SettingItem::render(move |_, _, cx| {
-                    div()
-                        .text_color(theme::palette(cx).danger)
-                        .child(text(Key::SettingsSaveFailed, language))
-                })),
-            )
-        } else {
-            page
+        for (failed, message) in [
+            (self.language_save_failed, Key::SettingsSaveFailed),
+            (
+                self.text_scale_save_failed,
+                Key::SettingsInterfaceTextScaleSaveFailed,
+            ),
+        ] {
+            if failed {
+                page = page.group(SettingGroup::new().item(SettingItem::render(
+                    move |_, _, cx| {
+                        div()
+                            .text_color(theme::palette(cx).danger)
+                            .child(text(message, language))
+                    },
+                )));
+            }
         }
+        page
     }
 
     fn theme_edit<T: 'static>(
@@ -238,7 +279,7 @@ impl SettingsWindow {
             }));
         }
         SettingPage::new(text(Key::SettingsAppearance, language))
-            .icon(IconName::Palette)
+            .icon(Icon::new(IconName::Palette).with_size(px(14.)))
             .group(group)
     }
 
@@ -396,7 +437,10 @@ impl SettingsWindow {
                                                 Button::new(("reset", id))
                                                     .ghost()
                                                     .small()
-                                                    .icon(IconName::RotateCw)
+                                                    .child(
+                                                        Icon::new(IconName::RotateCw)
+                                                            .with_size(px(12.)),
+                                                    )
                                                     .accessibility_label(format!(
                                                         "{reset_label}: {label}"
                                                     ))
@@ -425,7 +469,7 @@ impl SettingsWindow {
             })
         });
         SettingPage::new(text(Key::SettingsShortcuts, language))
-            .icon(IconName::SquareTerminal)
+            .icon(Icon::new(IconName::SquareTerminal).with_size(px(14.)))
             .description(text(Key::ShortcutHelp, language))
             .group(SettingGroup::new().items(rows))
     }
@@ -433,7 +477,7 @@ impl SettingsWindow {
     fn about_page(&self, language: Language) -> SettingPage {
         let app = self.app.clone();
         SettingPage::new(text(Key::About, language))
-            .icon(IconName::Info)
+            .icon(Icon::new(IconName::Info).with_size(px(14.)))
             .group(SettingGroup::new().title("logd").items([
                 SettingItem::new(
                     text(Key::Version, language),
@@ -479,6 +523,7 @@ impl Render for SettingsWindow {
         };
         let app = app.read(cx);
         let language = app.language();
+        let sidebar_min = px(144.) * app.interface_text_scale().factor().max(1.);
         let title = text(Key::Settings, language);
         if self.title_language != Some(language) {
             self.title_language = Some(language);
@@ -491,7 +536,7 @@ impl Render for SettingsWindow {
                 .gap_2()
                 .items_center()
                 .h_full()
-                .child(Icon::new(IconName::Settings).small())
+                .child(Icon::new(IconName::Settings).with_size(px(14.)))
                 .child(title)
                 .into_any_element(),
             div().into_any_element(),
@@ -511,7 +556,7 @@ impl Render for SettingsWindow {
                     Settings::new("logd-settings")
                         .searchable(false)
                         .sidebar_width(px(208.))
-                        .sidebar_size_range(px(144.)..px(240.))
+                        .sidebar_size_range(sidebar_min..px(240.))
                         .with_group_variant(GroupBoxVariant::Outline)
                         .pages([
                             self.general_page(app, language, cx),

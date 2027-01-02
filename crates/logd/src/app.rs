@@ -43,6 +43,7 @@ use logd_core::{
 use crate::i18n::{text, Key, Language, LanguagePreference};
 use crate::live_log::{LiveLogEvent, LiveLogService};
 use crate::log_view::{filter_keyword, AddFilterFromSelection, Loaded, LogView, MarkAdded};
+use crate::settings::InterfaceTextScale;
 use crate::shortcuts::{Binding, Command, Shortcuts};
 use crate::theme::{self, ThemePreference};
 use crate::ui::dock::{
@@ -449,6 +450,7 @@ pub struct LogdApp {
     save_layout_task: Option<Task<()>>,
     language: Language,
     language_preference: LanguagePreference,
+    interface_text_scale: InterfaceTextScale,
     theme_preference: ThemePreference,
     shortcuts: Shortcuts,
     settings_opening: bool,
@@ -465,6 +467,7 @@ impl LogdApp {
     fn new(
         initial: Vec<PathBuf>,
         theme_preference: ThemePreference,
+        interface_text_scale: InterfaceTextScale,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -762,6 +765,7 @@ impl LogdApp {
             save_layout_task: None,
             language,
             language_preference,
+            interface_text_scale,
             theme_preference,
             shortcuts: crate::settings::load_shortcuts(),
             settings_opening: false,
@@ -2292,9 +2296,30 @@ impl LogdApp {
     fn sync_theme(&self, appearance: WindowAppearance, cx: &mut App) {
         let theme_name = self.theme_preference.active_name(appearance);
         if cx.theme().theme_name().as_ref() != theme_name {
-            theme::apply_named_theme(theme_name, cx);
+            theme::apply_named_theme(theme_name, self.interface_text_scale, cx);
             cx.refresh_windows();
         }
+    }
+
+    pub(crate) fn interface_text_scale(&self) -> InterfaceTextScale {
+        self.interface_text_scale
+    }
+
+    /// Applies an allowed scale to both windows on the UI thread after saving
+    /// the small preference file. No log viewport state is changed.
+    pub(crate) fn set_interface_text_scale(
+        &mut self,
+        scale: InterfaceTextScale,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        if self.interface_text_scale != scale {
+            crate::settings::save_interface_text_scale(scale)?;
+            self.interface_text_scale = scale;
+            theme::apply_interface_text_scale(scale, cx);
+            self.notify_settings_window(cx);
+            cx.notify();
+        }
+        Ok(())
     }
 
     pub(crate) fn set_language_preference(
@@ -4279,7 +4304,7 @@ impl LogdApp {
                     .min_h(px(28.))
                     .px_2()
                     .items_center()
-                    .text_size(px(12.))
+                    .text_size(theme::ui_text_size(12.))
                     .cursor_pointer()
                     .when(search_suggestion_index == Some(index), |row| {
                         row.bg(palette.selection)
@@ -4375,7 +4400,7 @@ impl LogdApp {
             .bg(palette.tab_bar)
             .border_b_1()
             .border_color(palette.border)
-            .text_size(px(12.))
+            .text_size(theme::ui_text_size(12.))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
             .on_scroll(move |event, window, cx| {
@@ -4651,7 +4676,7 @@ impl LogdApp {
             .size_full()
             .bg(palette.background)
             .text_color(palette.foreground)
-            .text_size(px(12.))
+            .text_size(theme::ui_text_size(12.))
             .p_2()
             .gap_2()
             .child(toolbar)
@@ -4839,7 +4864,7 @@ impl LogdApp {
             .size_full()
             .bg(palette.background)
             .text_color(palette.foreground)
-            .text_size(px(12.))
+            .text_size(theme::ui_text_size(12.))
             .when(editor_open, |column| {
                 column.child(
                     v_flex()
@@ -5264,7 +5289,7 @@ impl LogdApp {
                                 .child(
                                     div()
                                         .ml_auto()
-                                        .text_size(px(10.))
+                                        .text_size(theme::ui_text_size(10.))
                                         .text_color(palette.muted)
                                         .child(indices.len().to_string()),
                                 )
@@ -5425,7 +5450,7 @@ impl LogdApp {
             .min_h_0()
             .bg(palette.background)
             .text_color(palette.foreground)
-            .text_size(px(12.));
+            .text_size(theme::ui_text_size(12.));
 
         if !has_results {
             return panel
@@ -5753,7 +5778,7 @@ impl LogdApp {
             .gap_2()
             .bg(palette.status)
             .text_color(palette.foreground)
-            .text_size(px(11.))
+            .text_size(theme::ui_text_size(11.))
             .child(bar)
             .when_some(update.status.status_action(), |bar, action| {
                 let details = update.details();
@@ -5895,7 +5920,7 @@ impl Render for DraggedFilterGroup {
             .border_color(palette.border)
             .bg(palette.background)
             .text_color(palette.foreground)
-            .text_size(px(12.))
+            .text_size(theme::ui_text_size(12.))
             .child(filter_group_grip(palette.muted))
             .child(
                 div()
@@ -6326,7 +6351,7 @@ fn render_filter_row(
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(10.))
+                            .text_size(theme::ui_text_size(10.))
                             .text_color(palette.muted)
                             .child(filter.description.clone()),
                     )
@@ -6375,7 +6400,7 @@ fn render_filter_row(
                     Button::new(("filter-match-count", index))
                         .ghost()
                         .xsmall()
-                        .text_size(px(10.))
+                        .text_size(theme::ui_text_size(10.))
                         .text_color(palette.muted)
                         .label(match (match_count, match_position) {
                             (Some(count), Some(position)) => format!("{position}/{}", group(count)),
@@ -6766,11 +6791,18 @@ pub fn run(initial: Vec<PathBuf>) {
         gpui_kit::init(cx);
         crate::theme::register_builtin_themes(cx);
         let theme_preference = crate::settings::load_theme_preference(cx);
-        theme::apply_named_theme(theme_preference.active_name(cx.window_appearance()), cx);
+        let interface_text_scale = crate::settings::load_interface_text_scale();
+        theme::apply_named_theme(
+            theme_preference.active_name(cx.window_appearance()),
+            interface_text_scale,
+            cx,
+        );
         let initial = initial.clone();
         let options = crate::platform::window_options(cx);
         gpui_kit::open_window(options, cx, move |window, cx| {
-            let view = cx.new(|cx| LogdApp::new(initial, theme_preference, window, cx));
+            let view = cx.new(|cx| {
+                LogdApp::new(initial, theme_preference, interface_text_scale, window, cx)
+            });
             // Keep the release executable's first client area identical to dev builds.
             // Some Windows packaging/runtime combinations adjust the requested bounds
             // while creating the native window; resize after the platform window exists.

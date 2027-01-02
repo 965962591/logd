@@ -11,6 +11,7 @@ use crate::theme::{self, ThemePreference, ThemePreferenceMode};
 const FILTER_PLACEMENT_KEY: &str = "filter_placement";
 const FUZZY_SEARCH_KEY: &str = "fuzzy_search_enabled";
 const LANGUAGE_KEY: &str = "language";
+const INTERFACE_TEXT_SCALE_KEY: &str = "interface_text_scale";
 const SETTINGS_FILE: &str = "settings.conf";
 const DOCK_LAYOUT_FILE: &str = "dock-layout.json";
 const RECENT_FILES_FILE: &str = "recent-files.json";
@@ -20,6 +21,73 @@ const THEME_FILE: &str = "theme.conf";
 const SHORTCUTS_FILE: &str = "shortcuts.json";
 const MAX_RECENT_FILES: usize = 10;
 pub const MAX_SEARCH_HISTORY: usize = 20;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InterfaceTextScale {
+    Percent85,
+    #[default]
+    Percent100,
+    Percent110,
+    Percent120,
+    Percent130,
+}
+
+impl InterfaceTextScale {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Percent85,
+        Self::Percent100,
+        Self::Percent110,
+        Self::Percent120,
+        Self::Percent130,
+    ];
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|scale| scale.as_str() == value.trim())
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Percent85 => "85",
+            Self::Percent100 => "100",
+            Self::Percent110 => "110",
+            Self::Percent120 => "120",
+            Self::Percent130 => "130",
+        }
+    }
+
+    pub(crate) fn factor(self) -> f32 {
+        match self {
+            Self::Percent85 => 0.85,
+            Self::Percent100 => 1.0,
+            Self::Percent110 => 1.1,
+            Self::Percent120 => 1.2,
+            Self::Percent130 => 1.3,
+        }
+    }
+}
+
+/// Reads the small desktop preference at startup; missing or invalid values use 100%.
+pub(crate) fn load_interface_text_scale() -> InterfaceTextScale {
+    read_cache_file(SETTINGS_FILE)
+        .map(|contents| parse_interface_text_scale(&contents))
+        .unwrap_or_default()
+}
+
+/// Persists only the preference key; errors leave the caller's UI state unchanged.
+pub(crate) fn save_interface_text_scale(scale: InterfaceTextScale) -> io::Result<()> {
+    save_setting(INTERFACE_TEXT_SCALE_KEY, scale.as_str())
+}
+
+fn parse_interface_text_scale(contents: &str) -> InterfaceTextScale {
+    contents
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == INTERFACE_TEXT_SCALE_KEY)
+        .and_then(|(_, value)| InterfaceTextScale::parse(value))
+        .unwrap_or_default()
+}
 
 pub(crate) fn load_shortcuts() -> Shortcuts {
     cache_file_path(SHORTCUTS_FILE)
@@ -392,6 +460,42 @@ fn parse_search_history(contents: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interface_text_scale_defaults_to_100_for_missing_or_invalid_settings() {
+        for contents in [
+            "",
+            "language=en-US\n",
+            "interface_text_scale=95\n",
+            "interface_text_scale=abc\n",
+        ] {
+            assert_eq!(
+                parse_interface_text_scale(contents),
+                InterfaceTextScale::Percent100
+            );
+        }
+    }
+
+    #[test]
+    fn interface_text_scale_settings_round_trip_and_preserve_other_keys() {
+        let original = "# settings\nlanguage=en-US\nfuzzy_search_enabled=off\nfuture_option=1\n";
+        let mut contents = original.to_string();
+        for (scale, value, factor) in [
+            (InterfaceTextScale::Percent85, "85", 0.85),
+            (InterfaceTextScale::Percent110, "110", 1.1),
+            (InterfaceTextScale::Percent120, "120", 1.2),
+            (InterfaceTextScale::Percent130, "130", 1.3),
+            (InterfaceTextScale::Percent100, "100", 1.0),
+        ] {
+            contents = upsert_setting(&contents, INTERFACE_TEXT_SCALE_KEY, scale.as_str());
+            assert_eq!(
+                contents,
+                format!("{original}interface_text_scale={value}\n")
+            );
+            assert_eq!(parse_interface_text_scale(&contents), scale);
+            assert_eq!(scale.factor(), factor);
+        }
+    }
 
     #[test]
     fn group_order_keeps_ungrouped_and_ignores_duplicates() {

@@ -543,7 +543,7 @@ impl FilterGroupRename {
             .when_some(self.error, |editor, error| {
                 editor.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(theme::ui_text_size(11.))
                         .text_color(danger)
                         .child(text(error, lang)),
                 )
@@ -1189,7 +1189,7 @@ impl Panel for MarkPanel {
             .unwrap_or_default();
         Some(
             div()
-                .text_size(px(12.))
+                .text_size(theme::ui_text_size(12.))
                 .text_color(theme::palette(cx).muted)
                 .child(count.to_string()),
         )
@@ -1258,7 +1258,7 @@ impl Render for MarkPanel {
             .min_h_0()
             .bg(palette.background)
             .text_color(palette.foreground)
-            .text_size(px(12.))
+            .text_size(theme::ui_text_size(12.))
             .on_key_down(cx.listener(move |this, event, window, cx| {
                 this.on_key(event, keys.as_slice(), window, cx)
             }))
@@ -2190,7 +2190,7 @@ impl Panel for SearchResultsPanel {
         Some(
             h_flex()
                 .flex_shrink_0()
-                .text_size(px(12.))
+                .text_size(theme::ui_text_size(12.))
                 .text_color(palette.muted)
                 .child(summary),
         )

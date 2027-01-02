@@ -119,8 +119,9 @@ impl SearchExpansion {
                         Button::new("title-open-search")
                             .small()
                             .ghost()
-                            .icon(IconName::Search)
+                            .child(Icon::new(IconName::Search).with_size(px(14.)))
                             .text_color(palette.foreground)
+                            .px_0()
                             .w(SEARCH_BUTTON_SIZE)
                             .h_full()
                             .accessibility_label(button_label)
@@ -222,7 +223,7 @@ pub fn panel_toggle(
     action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     Button::new(id)
-        .icon(if open { open_icon } else { closed_icon })
+        .child(Icon::new(if open { open_icon } else { closed_icon }).with_size(px(14.)))
         .small()
         .ghost()
         .toggled(open)
@@ -523,5 +524,5 @@ fn control(
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
         })
-        .child(Icon::new(icon).small())
+        .child(Icon::new(icon).with_size(px(14.)))
 }

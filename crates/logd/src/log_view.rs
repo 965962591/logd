@@ -92,6 +92,7 @@ impl ScrollbarHandle for LogScrollHandle {
 const MIN_FONT_SIZE: f32 = 8.0;
 const MAX_FONT_SIZE: f32 = 32.0;
 const LINE_HEIGHT_PADDING: f32 = 5.0;
+const LOG_TEXT_INSET: f32 = 8.0;
 const SEARCH_RESULT_FLASH_DURATION: Duration = Duration::from_millis(1_200);
 const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -1374,7 +1375,7 @@ impl LogView {
             font: font(theme::MONO),
             ..Default::default()
         };
-        let local_x = f32::from(x) - f32::from(self.last_area.origin.x) - gutter_w - 8.0
+        let local_x = f32::from(x) - f32::from(self.last_area.origin.x) - gutter_w - LOG_TEXT_INSET
             + self.doc.viewport().h_scroll();
         window
             .text_system()
@@ -2107,7 +2108,8 @@ impl LogView {
                     &[run],
                     None,
                 );
-                8.0 + f32::from(shaped.x_for_index(selection.active.byte.min(shaped.len())))
+                LOG_TEXT_INSET
+                    + f32::from(shaped.x_for_index(selection.active.byte.min(shaped.len())))
                     - h_scroll
             });
 
@@ -2189,7 +2191,7 @@ impl LogView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .pl_2()
+            .pl(px(LOG_TEXT_INSET))
             .overflow_hidden()
             .cursor_text()
             .when_some(text_selection_bounds, |el, (left, width)| {
@@ -2221,7 +2223,7 @@ impl LogView {
                         .top_0()
                         .right_0()
                         .bottom_0()
-                        .left(px(8.))
+                        .left(px(LOG_TEXT_INSET))
                         .flex()
                         .items_center()
                         .whitespace_nowrap()
@@ -2329,8 +2331,8 @@ impl LogView {
                     .flex()
                     .flex_none()
                     .w(px(gutter_w))
-                    .pr_1()
-                    .gap_1()
+                    .pr(px(4.))
+                    .gap(px(4.))
                     .items_center()
                     .justify_end()
                     .bg(if fold_range.is_some() {
@@ -2359,7 +2361,7 @@ impl LogView {
                             .when(marked, |marker| {
                                 marker.child(
                                     Icon::new(IconName::ArrowRight)
-                                        .xsmall()
+                                        .with_size(px(12.))
                                         .text_color(palette.tab_active_indicator),
                                 )
                             })
@@ -2410,7 +2412,7 @@ impl LogView {
                                     } else {
                                         IconName::ChevronUp
                                     })
-                                    .xsmall(),
+                                    .with_size(px(12.)),
                                 )
                                 .tooltip(move |window, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new(text(
@@ -2826,7 +2828,7 @@ impl Render for LogView {
             })
             .fold(0.0, f32::max);
         // Rendered text has the same left padding as `line_content` below.
-        self.max_line_width = self.max_line_width.max(estimated_width + 8.0);
+        self.max_line_width = self.max_line_width.max(estimated_width + LOG_TEXT_INSET);
         let full_height = f32::from(area.size.height);
         self.doc.viewport_mut().set_height(full_height);
         let vertical_thumb_len = self.doc.viewport().thumb(full_height, theme::MIN_THUMB).1;

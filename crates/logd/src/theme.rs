@@ -1,7 +1,9 @@
 //! Shared layout values and colors derived from the active gpui-kit theme.
 
-use gpui::{rgb, App, Hsla, Rgba, SharedString, WindowAppearance};
-use gpui_kit::component::{ActiveTheme as _, ThemeMode, ThemeRegistry};
+use gpui::{px, rems, rgb, App, Hsla, Rems, Rgba, SharedString, WindowAppearance};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeRegistry};
+
+use crate::settings::InterfaceTextScale;
 
 const DARK_SURFACE_RGB: u32 = 0x171717;
 pub const DEFAULT_LIGHT_THEME: &str = "Default Light";
@@ -171,14 +173,35 @@ pub(crate) fn named_theme_mode(name: &str, cx: &App) -> Option<ThemeMode> {
         .map(|config| config.mode)
 }
 
-pub fn apply_named_theme(name: &str, cx: &mut App) {
+pub(crate) fn apply_named_theme(name: &str, scale: InterfaceTextScale, cx: &mut App) {
     let Some(config) = ThemeRegistry::global(cx).themes().get(name).cloned() else {
         return;
     };
     let mode = config.mode;
-    gpui_kit::component::Theme::global_mut(cx).apply_config(&config);
-    gpui_kit::component::Theme::change(mode, None, cx);
+    Theme::global_mut(cx).apply_config(&config);
+    Theme::change(mode, None, cx);
     apply_dark_surface(cx);
+    apply_interface_text_scale(scale, cx);
+}
+
+/// Sets Kit typography on the UI thread from the unscaled theme config, never
+/// from the previous percentage. Kit invalidates all windows, including overlays.
+pub(crate) fn apply_interface_text_scale(scale: InterfaceTextScale, cx: &mut App) {
+    Theme::update(cx, |theme| {
+        let config = if theme.mode.is_dark() {
+            &theme.dark_theme
+        } else {
+            &theme.light_theme
+        };
+        theme.font_size = px(config.font_size.unwrap_or(16.)) * scale.factor();
+        theme.mono_font_size = px(config.mono_font_size.unwrap_or(13.)) * scale.factor();
+    });
+}
+
+/// Converts legacy interface font sizes (specified at a 16px baseline) to Kit
+/// typography units. The log viewport uses independent pixel metrics instead.
+pub(crate) fn ui_text_size(baseline: f32) -> Rems {
+    rems(baseline / 16.)
 }
 
 pub fn palette(cx: &App) -> Palette {
